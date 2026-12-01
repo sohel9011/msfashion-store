@@ -112,7 +112,7 @@ function verifySessionToken(token: string): Record<string, unknown> | null {
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '8mb' }));
 
   app.post('/api/admin/login', (req, res) => {
     const clientIp = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'local').split(',')[0].trim();
@@ -756,6 +756,280 @@ async function startServer() {
     return res.json(payload);
   });
 
+
+  const STOREFRONT_CACHE_FILE = path.resolve(process.cwd(), '.msf-storefront-cache.json');
+  const STOREFRONT_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours in-memory + disk cache
+  let storefrontCatalogMemoryCache: {
+    expiresAt: number;
+    quotaBlockedUntil: number;
+    payload: Record<string, unknown> | null;
+  } = {
+    expiresAt: 0,
+    quotaBlockedUntil: 0,
+    payload: null,
+  };
+
+  function getFirebaseProjectInfo(): { projectId: string; databaseId: string; apiKey: string } {
+    try {
+      if (fs.existsSync(FIREBASE_CONFIG_FILE)) {
+        const cfg = JSON.parse(fs.readFileSync(FIREBASE_CONFIG_FILE, 'utf8'));
+        return {
+          projectId: String(cfg?.projectId || ''),
+          databaseId: String(cfg?.firestoreDatabaseId || '(default)'),
+          apiKey: String(cfg?.apiKey || ''),
+        };
+      }
+    } catch {
+      // ignore
+    }
+    return { projectId: '', databaseId: '(default)', apiKey: '' };
+  }
+
+  function decodeFirestoreValue(val: unknown): unknown {
+    if (!val || typeof val !== 'object') return null;
+    const v = val as Record<string, unknown>;
+    if ('nullValue' in v) return null;
+    if ('booleanValue' in v) return Boolean(v.booleanValue);
+    if ('integerValue' in v) return Number(v.integerValue);
+    if ('doubleValue' in v) return Number(v.doubleValue);
+    if ('stringValue' in v) return String(v.stringValue);
+    if ('timestampValue' in v) return String(v.timestampValue);
+    if ('referenceValue' in v) return String(v.referenceValue);
+    if ('arrayValue' in v) {
+      const arrObj = v.arrayValue as { values?: unknown[] } | undefined;
+      return Array.isArray(arrObj?.values) ? arrObj.values.map(decodeFirestoreValue) : [];
+    }
+    if ('mapValue' in v) {
+      const mapObj = v.mapValue as { fields?: Record<string, unknown> } | undefined;
+      return decodeFirestoreFields(mapObj?.fields || {});
+    }
+    return null;
+  }
+
+  function decodeFirestoreFields(fields: Record<string, unknown>): Record<string, unknown> {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(fields || {})) {
+      out[k] = decodeFirestoreValue(v);
+    }
+    return out;
+  }
+
+  function sanitizePublicCatalogPayload(raw: Record<string, unknown>): Record<string, unknown> {
+    const rawSettings = raw.settings && typeof raw.settings === 'object' ? { ...(raw.settings as Record<string, unknown>) } : null;
+    if (rawSettings && rawSettings.stockAlertConfig && typeof rawSettings.stockAlertConfig === 'object') {
+      const sac = { ...(rawSettings.stockAlertConfig as Record<string, unknown>) };
+      delete sac.alertEmail;
+      rawSettings.stockAlertConfig = sac;
+    }
+    return {
+      ok: true,
+      source: 'server-cache',
+      cachedAt: typeof raw.cachedAt === 'string' ? raw.cachedAt : new Date().toISOString(),
+      settings: rawSettings,
+      categories: Array.isArray(raw.categories) ? raw.categories : [],
+      banners: Array.isArray(raw.banners) ? raw.banners : [],
+      products: Array.isArray(raw.products) ? raw.products : [],
+      reviews: Array.isArray(raw.reviews) ? raw.reviews : [],
+    };
+  }
+
+  function loadDiskCatalogCache(): Record<string, unknown> | null {
+    try {
+      if (!fs.existsSync(STOREFRONT_CACHE_FILE)) return null;
+      const parsed = JSON.parse(fs.readFileSync(STOREFRONT_CACHE_FILE, 'utf8'));
+      if (parsed && typeof parsed === 'object' && Array.isArray(parsed.products)) {
+        return sanitizePublicCatalogPayload(parsed as Record<string, unknown>);
+      }
+    } catch {
+      // ignore corrupted cache
+    }
+    return null;
+  }
+
+  function saveCatalogCache(payload: Record<string, unknown>) {
+    const clean = sanitizePublicCatalogPayload(payload);
+    storefrontCatalogMemoryCache = {
+      expiresAt: Date.now() + STOREFRONT_CACHE_TTL_MS,
+      quotaBlockedUntil: 0,
+      payload: clean,
+    };
+    try {
+      fs.writeFileSync(STOREFRONT_CACHE_FILE, JSON.stringify(clean));
+    } catch {
+      // ignore read-only disk environments
+    }
+    return clean;
+  }
+
+  async function runPublicFirestoreQuery(
+    baseDocsUrl: string,
+    collectionId: string,
+    filters: Array<{ field: string; value: unknown }>,
+    limitCount = 100
+  ): Promise<{ docs: Array<Record<string, unknown>>; quotaExceeded: boolean }> {
+    const whereClause =
+      filters.length === 1
+        ? {
+            fieldFilter: {
+              field: { fieldPath: filters[0].field },
+              op: 'EQUAL',
+              value:
+                typeof filters[0].value === 'boolean'
+                  ? { booleanValue: filters[0].value }
+                  : { stringValue: String(filters[0].value) },
+            },
+          }
+        : filters.length > 1
+          ? {
+              compositeFilter: {
+                op: 'AND',
+                filters: filters.map((f) => ({
+                  fieldFilter: {
+                    field: { fieldPath: f.field },
+                    op: 'EQUAL',
+                    value:
+                      typeof f.value === 'boolean'
+                        ? { booleanValue: f.value }
+                        : { stringValue: String(f.value) },
+                  },
+                })),
+              },
+            }
+          : undefined;
+
+    const resp = await fetch(`${baseDocsUrl}:runQuery`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId }],
+          ...(whereClause ? { where: whereClause } : {}),
+          limit: limitCount,
+        },
+      }),
+      signal: AbortSignal.timeout(9000),
+    });
+
+    if (resp.status === 429) {
+      return { docs: [], quotaExceeded: true };
+    }
+    if (!resp.ok) {
+      return { docs: [], quotaExceeded: false };
+    }
+    const rows = (await resp.json().catch(() => [])) as Array<{ document?: { name?: string; fields?: Record<string, unknown> } }>;
+    const docs: Array<Record<string, unknown>> = [];
+    for (const row of rows) {
+      if (!row?.document?.fields) continue;
+      const docName = String(row.document.name || '');
+      const docId = docName.split('/').pop() || '';
+      docs.push({ id: docId, ...decodeFirestoreFields(row.document.fields) });
+    }
+    return { docs, quotaExceeded: false };
+  }
+
+  app.get('/api/storefront/catalog', async (req, res) => {
+    const force = String(req.query.refresh || '') === '1';
+    const now = Date.now();
+
+    if (!force && storefrontCatalogMemoryCache.payload && storefrontCatalogMemoryCache.expiresAt > now) {
+      res.setHeader('Cache-Control', 'public, max-age=120');
+      return res.json(storefrontCatalogMemoryCache.payload);
+    }
+
+    if (!force && !storefrontCatalogMemoryCache.payload) {
+      const diskPayload = loadDiskCatalogCache();
+      if (diskPayload) {
+        const cachedTs = Date.parse(String(diskPayload.cachedAt || '')) || 0;
+        if (cachedTs && now - cachedTs < STOREFRONT_CACHE_TTL_MS) {
+          storefrontCatalogMemoryCache.payload = diskPayload;
+          storefrontCatalogMemoryCache.expiresAt = cachedTs + STOREFRONT_CACHE_TTL_MS;
+          res.setHeader('Cache-Control', 'public, max-age=120');
+          return res.json(diskPayload);
+        }
+        storefrontCatalogMemoryCache.payload = diskPayload;
+      }
+    }
+
+    if (storefrontCatalogMemoryCache.quotaBlockedUntil > now) {
+      if (storefrontCatalogMemoryCache.payload) {
+        return res.json({ ...storefrontCatalogMemoryCache.payload, stale: true, quotaExceeded: true });
+      }
+      return res.status(200).json({ ok: false, quotaExceeded: true, retryAfterMs: storefrontCatalogMemoryCache.quotaBlockedUntil - now });
+    }
+
+    const { projectId, databaseId, apiKey } = getFirebaseProjectInfo();
+    if (!projectId) {
+      return res.status(200).json({ ok: false, error: 'Firebase project not configured' });
+    }
+
+    const baseDocsUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents`;
+    const keyQs = apiKey ? `?key=${encodeURIComponent(apiKey)}` : '';
+
+    try {
+      const [settingsResp, catRes, banRes, prodRes, revRes] = await Promise.all([
+        fetch(`${baseDocsUrl}/settings/public${keyQs}`, { signal: AbortSignal.timeout(8000) }),
+        runPublicFirestoreQuery(baseDocsUrl, 'categories', [{ field: 'enabled', value: true }], 100),
+        runPublicFirestoreQuery(baseDocsUrl, 'banners', [{ field: 'enabled', value: true }], 30),
+        runPublicFirestoreQuery(baseDocsUrl, 'products', [{ field: 'active', value: true }, { field: 'published', value: true }], 120),
+        runPublicFirestoreQuery(baseDocsUrl, 'reviews', [{ field: 'status', value: 'approved' }], 30),
+      ]);
+
+      const hitQuota = settingsResp.status === 429 || catRes.quotaExceeded || banRes.quotaExceeded || prodRes.quotaExceeded || revRes.quotaExceeded;
+      if (hitQuota) {
+        storefrontCatalogMemoryCache.quotaBlockedUntil = now + 5 * 60 * 1000;
+        if (storefrontCatalogMemoryCache.payload) {
+          return res.json({ ...storefrontCatalogMemoryCache.payload, stale: true, quotaExceeded: true });
+        }
+        return res.status(200).json({ ok: false, quotaExceeded: true });
+      }
+
+      let settingsObj: Record<string, unknown> | null = null;
+      if (settingsResp.ok) {
+        const sJson = (await settingsResp.json().catch(() => null)) as { fields?: Record<string, unknown> } | null;
+        if (sJson?.fields) settingsObj = decodeFirestoreFields(sJson.fields);
+      }
+
+      const sortedCats = [...catRes.docs].sort((a, b) => Number(a.order || 0) - Number(b.order || 0));
+      const sortedBans = [...banRes.docs].sort((a, b) => Number(a.order || 0) - Number(b.order || 0));
+      const sortedProds = [...prodRes.docs].sort((a, b) => Date.parse(String(b.createdAt || '')) - Date.parse(String(a.createdAt || '')));
+      const sortedRevs = [...revRes.docs].sort((a, b) => Date.parse(String(b.createdAt || '')) - Date.parse(String(a.createdAt || '')));
+
+      const saved = saveCatalogCache({
+        cachedAt: new Date().toISOString(),
+        settings: settingsObj,
+        categories: sortedCats,
+        banners: sortedBans,
+        products: sortedProds,
+        reviews: sortedRevs,
+      });
+
+      res.setHeader('Cache-Control', 'public, max-age=120');
+      return res.json(saved);
+    } catch {
+      if (storefrontCatalogMemoryCache.payload) {
+        return res.json({ ...storefrontCatalogMemoryCache.payload, stale: true });
+      }
+      return res.status(200).json({ ok: false, error: 'Storefront cache unavailable' });
+    }
+  });
+
+  app.post('/api/storefront/catalog/sync', async (req, res) => {
+    const isAuthorized = await verifyAdminRequest(req);
+    if (!isAuthorized) {
+      return res.status(403).json({ error: 'Unauthorized admin session' });
+    }
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const existing = storefrontCatalogMemoryCache.payload || loadDiskCatalogCache() || {};
+    const saved = saveCatalogCache({
+      cachedAt: new Date().toISOString(),
+      settings: body.settings !== undefined ? body.settings : existing.settings,
+      categories: Array.isArray(body.categories) ? body.categories : existing.categories,
+      banners: Array.isArray(body.banners) ? body.banners : existing.banners,
+      products: Array.isArray(body.products) ? body.products : existing.products,
+      reviews: Array.isArray(body.reviews) ? body.reviews : existing.reviews,
+    });
+    return res.json({ ok: true, cachedAt: saved.cachedAt, productCount: (saved.products as unknown[]).length });
+  });
 
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {

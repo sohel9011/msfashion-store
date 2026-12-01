@@ -1060,7 +1060,7 @@
       }
     }
 
-    /* Empty State */
+    /* Empty State & Loading Skeleton */
     .empty-state {
       padding: 36px 16px;
       text-align: center;
@@ -1068,6 +1068,32 @@
       border: 1px dashed var(--border-strong);
       border-radius: var(--radius-md);
       color: var(--text-secondary);
+    }
+    @keyframes msfPulse {
+      0%, 100% { opacity: 0.55; }
+      50% { opacity: 1; }
+    }
+    .skeleton-card {
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-md);
+      overflow: hidden;
+      background: var(--bg-surface);
+      animation: msfPulse 1.3s ease-in-out infinite;
+    }
+    .skeleton-img {
+      aspect-ratio: 39 / 43;
+      background: #e9e9e7;
+    }
+    .skeleton-lines {
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .skeleton-line {
+      height: 11px;
+      border-radius: 4px;
+      background: #e5e5e2;
     }
 
     /* Filters Toolbar */
@@ -4658,7 +4684,6 @@
         }
       }
     }
-    testConnection();
 
     // =========================================================================
     // 2. OFFICIAL BRAND CONSTANTS & INITIAL SEED DEFINITIONS
@@ -4990,6 +5015,11 @@
       productsHasMore: true,
       banners: [],
       reviews: [],
+      catalogLoading: true,
+      catalogSource: '',
+      quotaExceeded: false,
+      adminLoadedOnce: false,
+      adminLastFetchedAt: 0,
       cart: JSON.parse(localStorage.getItem('msf_cart') || '[]'),
       wishlist: JSON.parse(localStorage.getItem('msf_wishlist') || '[]'),
       compareIds: JSON.parse(localStorage.getItem('msf_compare') || '[]').slice(0, 3),
@@ -5532,7 +5562,7 @@
       });
     }
 
-    async function compressImageToDataUrl(file, maxWidth = 800, quality = 0.76) {
+    async function compressImageToDataUrl(file, maxWidth = 560, quality = 0.60) {
       return new Promise((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = (ev) => {
@@ -5565,8 +5595,8 @@
               };
 
               let out = tryEncode(maxWidth, quality);
-              if (out.length > 140000) out = tryEncode(640, 0.66);
-              if (out.length > 140000) out = tryEncode(480, 0.56);
+              if (out.length > 56000) out = tryEncode(460, 0.52);
+              if (out.length > 56000) out = tryEncode(360, 0.44);
               resolve(out);
             } catch (err) {
               reject(err instanceof Error ? err : new Error(`Unable to encode image: ${file?.name || 'image'}`));
@@ -5584,7 +5614,7 @@
       });
     }
 
-    async function recompressDataUrl(dataUrl, maxWidth = 520, quality = 0.60) {
+    async function recompressDataUrl(dataUrl, maxWidth = 440, quality = 0.52) {
       if (!String(dataUrl || '').startsWith('data:image/')) return dataUrl;
       return new Promise((resolve) => {
         const img = new Image();
@@ -5623,22 +5653,22 @@
       });
     }
 
-    async function ensureInlineUrlFits(url, fallbackUrl = '', maxLen = 220000) {
+    async function ensureInlineUrlFits(url, fallbackUrl = '', maxLen = 65000) {
       let current = String(url || '').trim();
       if (!current) return String(fallbackUrl || '').slice(0, maxLen);
       if (current.length <= maxLen) return current;
       if (current.startsWith('data:image/')) {
         const passes = [
-          { maxW: 900, q: 0.72 },
-          { maxW: 680, q: 0.62 },
-          { maxW: 480, q: 0.52 },
-          { maxW: 320, q: 0.42 }
+          { maxW: 560, q: 0.60 },
+          { maxW: 440, q: 0.52 },
+          { maxW: 340, q: 0.44 },
+          { maxW: 260, q: 0.36 }
         ];
         for (const pass of passes) {
           current = await recompressDataUrl(current, pass.maxW, pass.q);
           if (current.length <= maxLen) return current;
         }
-        throw new Error(`Image is too large for inline fallback (${Math.round(current.length / 1024)} KB). Choose a smaller image or check Firebase Storage.`);
+        throw new Error(`Image is too large for inline fallback (${Math.round(current.length / 1024)} KB). Choose a smaller image or paste an external image URL.`);
       }
       return current.slice(0, maxLen);
     }
@@ -5748,8 +5778,195 @@
       return { url: dataUrl, storagePath: '', compressedFile: compressed };
     }
     // =========================================================================
-    // 6. FIRESTORE DATA LOADING & REAL-TIME LISTENERS
+    // 6. ZERO-READ STOREFRONT CACHE + FIRESTORE LOADERS
     // =========================================================================
+    const PUBLIC_CATALOG_CACHE_KEY = 'msf_public_catalog_v1';
+    const PUBLIC_CATALOG_CACHE_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours browser cache
+
+    function isQuotaExceededError(err) {
+      const code = String(err?.code || '').toLowerCase();
+      const msg = String(err?.message || err || '').toLowerCase();
+      return code.includes('resource-exhausted') || msg.includes('quota exceeded') || msg.includes('resource_exhausted') || msg.includes('429');
+    }
+
+    function readPublicCatalogLocalCache({ allowStale = false } = {}) {
+      try {
+        const raw = localStorage.getItem(PUBLIC_CATALOG_CACHE_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object') return null;
+        const ts = Number(parsed.savedAt || 0);
+        if (!allowStale && (!ts || Date.now() - ts > PUBLIC_CATALOG_CACHE_TTL_MS)) return null;
+        return parsed;
+      } catch {
+        return null;
+      }
+    }
+
+    function buildPublicCatalogSnapshotPayload() {
+      const s = { ...structuredClone(state.settings || DEFAULT_SETTINGS) };
+      if (s.stockAlertConfig && typeof s.stockAlertConfig === 'object') {
+        s.stockAlertConfig = { ...s.stockAlertConfig };
+        delete s.stockAlertConfig.alertEmail;
+      }
+      const activeProds = (state.products.length ? state.products : state.adminProducts)
+        .filter((p) => p && p.active !== false && p.published !== false);
+      const enabledCats = (state.categories.length ? state.categories : state.adminCategories)
+        .filter((c) => c && c.enabled !== false);
+      const enabledBans = (state.banners.length ? state.banners : state.adminBanners)
+        .filter((b) => b && b.enabled !== false);
+      const approvedRevs = (state.reviews.length ? state.reviews : state.adminReviews)
+        .filter((r) => r && r.status === 'approved');
+      return {
+        savedAt: Date.now(),
+        cachedAt: new Date().toISOString(),
+        settings: s,
+        categories: enabledCats,
+        banners: enabledBans,
+        products: activeProds,
+        reviews: approvedRevs
+      };
+    }
+
+    function writePublicCatalogLocalCache(payload = null) {
+      const snap = payload || buildPublicCatalogSnapshotPayload();
+      if (!Array.isArray(snap.products) || !snap.products.length) return;
+      try {
+        localStorage.setItem(PUBLIC_CATALOG_CACHE_KEY, JSON.stringify({ ...snap, savedAt: Date.now() }));
+      } catch {
+        // Ignore browser storage quota errors cleanly
+      }
+    }
+
+    function applyPublicCatalogPayload(payload, sourceLabel = 'cache') {
+      if (!payload || typeof payload !== 'object') return false;
+      let appliedAny = false;
+      if (payload.settings && typeof payload.settings === 'object') {
+        state.settings = {
+          ...structuredClone(DEFAULT_SETTINGS),
+          ...payload.settings,
+          paymentMethods: {
+            ...DEFAULT_SETTINGS.paymentMethods,
+            ...(payload.settings.paymentMethods || {})
+          },
+          homepageSections: {
+            ...DEFAULT_SETTINGS.homepageSections,
+            ...(payload.settings.homepageSections || {})
+          }
+        };
+        applyDynamicBranding();
+        appliedAny = true;
+      }
+      if (Array.isArray(payload.categories) && payload.categories.length) {
+        state.categories = payload.categories;
+        appliedAny = true;
+      }
+      if (Array.isArray(payload.banners)) {
+        state.banners = payload.banners;
+      }
+      if (Array.isArray(payload.products) && payload.products.length) {
+        state.products = payload.products;
+        state.productsHasMore = false;
+        appliedAny = true;
+      }
+      if (Array.isArray(payload.reviews)) {
+        state.reviews = payload.reviews;
+      }
+      if (appliedAny) {
+        state.catalogSource = sourceLabel;
+        renderMobileDrawerCategories();
+        renderCompareDock();
+      }
+      return appliedAny;
+    }
+
+    async function syncPublicStorefrontCache({ syncServer = true } = {}) {
+      const payload = buildPublicCatalogSnapshotPayload();
+      writePublicCatalogLocalCache(payload);
+      if (!syncServer) return;
+      try {
+        const headers = { 'Content-Type': 'application/json' };
+        let firebaseIdToken = '';
+        if (auth.currentUser && typeof auth.currentUser.getIdToken === 'function') {
+          firebaseIdToken = await auth.currentUser.getIdToken().catch(() => '');
+          if (firebaseIdToken) headers.Authorization = `Bearer ${firebaseIdToken}`;
+        }
+        if (state.adminSessionToken) {
+          headers['x-admin-session'] = state.adminSessionToken;
+        }
+        await fetch('/api/storefront/catalog/sync', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(6000)
+        });
+      } catch {
+        // Static hosting has no /api server endpoint
+      }
+    }
+
+    async function loadStorefrontCatalogZeroRead() {
+      // 1) Try same-origin Node server RAM/disk cache first (0 Firestore reads per visitor)
+      try {
+        const srvResp = await fetch('/api/storefront/catalog', {
+          headers: { Accept: 'application/json' },
+          signal: AbortSignal.timeout(4500)
+        });
+        const ct = srvResp.headers.get('content-type') || '';
+        if (srvResp.ok && ct.includes('application/json')) {
+          const data = await srvResp.json();
+          if (data?.quotaExceeded) state.quotaExceeded = true;
+          if (data?.ok && applyPublicCatalogPayload(data, data.stale ? 'server-stale-cache' : 'server-cache')) {
+            writePublicCatalogLocalCache(data);
+            return true;
+          }
+        }
+      } catch {
+        // Static hosting fallback below
+      }
+
+      // 2) Try static ./catalog.json (0 Firestore reads on GitHub Pages / static CDN)
+      try {
+        const staticResp = await fetch('./catalog.json', {
+          headers: { Accept: 'application/json' },
+          signal: AbortSignal.timeout(4000)
+        });
+        const ct = staticResp.headers.get('content-type') || '';
+        if (staticResp.ok && (ct.includes('json') || ct.includes('text/plain'))) {
+          const staticData = await staticResp.json().catch(() => null);
+          if (staticData && applyPublicCatalogPayload(staticData, 'static-catalog-json')) {
+            writePublicCatalogLocalCache(staticData);
+            return true;
+          }
+        }
+      } catch {
+        // Optional static catalog not present
+      }
+
+      // 3) Check browser localStorage cache (0 Firestore reads on repeat visits/refreshes)
+      const localCached = readPublicCatalogLocalCache({ allowStale: false });
+      if (localCached && applyPublicCatalogPayload(localCached, 'browser-cache')) {
+        return true;
+      }
+
+      // 4) Live Firestore fallback (only if not already flagged as quota-exceeded)
+      if (!state.quotaExceeded) {
+        await Promise.allSettled([loadSettings(), loadCategories(), loadBanners(), loadProducts(true), loadApprovedReviews()]);
+        if (state.products.length) {
+          state.catalogSource = 'firestore-live';
+          writePublicCatalogLocalCache();
+          return true;
+        }
+      }
+
+      // 5) Final safety fallback: use stale browser cache if available (better than empty store on 429)
+      const staleCached = readPublicCatalogLocalCache({ allowStale: true });
+      if (staleCached && applyPublicCatalogPayload(staleCached, 'browser-stale-cache')) {
+        return true;
+      }
+      return false;
+    }
+
     async function loadSettings() {
       try {
         const snap = await getDoc(doc(db, 'settings', 'public'));
@@ -5768,6 +5985,7 @@
           };
         }
       } catch (err) {
+        if (isQuotaExceededError(err)) state.quotaExceeded = true;
         console.warn('Settings load fallback:', err);
       }
       applyDynamicBranding();
@@ -5825,11 +6043,16 @@
         const snap = await getDocs(q);
         state.categories = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
       } catch (err) {
-        try {
-          const snap = await getDocs(query(collection(db, 'categories'), where('enabled', '==', true)));
-          state.categories = snap.docs.map((d) => ({ id: d.id, ...d.data() })).sort((a, b) => (a.order || 0) - (b.order || 0));
-        } catch (e2) {
-          console.warn('Categories load error:', e2);
+        if (isQuotaExceededError(err)) {
+          state.quotaExceeded = true;
+        } else {
+          try {
+            const snap = await getDocs(query(collection(db, 'categories'), where('enabled', '==', true)));
+            state.categories = snap.docs.map((d) => ({ id: d.id, ...d.data() })).sort((a, b) => (a.order || 0) - (b.order || 0));
+          } catch (e2) {
+            if (isQuotaExceededError(e2)) state.quotaExceeded = true;
+            console.warn('Categories load error:', e2);
+          }
         }
       }
       renderMobileDrawerCategories();
@@ -5840,12 +6063,17 @@
         const q = query(collection(db, 'banners'), where('enabled', '==', true), orderBy('order', 'asc'));
         const snap = await getDocs(q);
         state.banners = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-      } catch {
-        try {
-          const snap = await getDocs(query(collection(db, 'banners'), where('enabled', '==', true)));
-          state.banners = snap.docs.map((d) => ({ id: d.id, ...d.data() })).sort((a, b) => (a.order || 0) - (b.order || 0));
-        } catch {
-          state.banners = [];
+      } catch (err) {
+        if (isQuotaExceededError(err)) {
+          state.quotaExceeded = true;
+        } else {
+          try {
+            const snap = await getDocs(query(collection(db, 'banners'), where('enabled', '==', true)));
+            state.banners = snap.docs.map((d) => ({ id: d.id, ...d.data() })).sort((a, b) => (a.order || 0) - (b.order || 0));
+          } catch (e2) {
+            if (isQuotaExceededError(e2)) state.quotaExceeded = true;
+            state.banners = [];
+          }
         }
       }
     }
@@ -5878,19 +6106,24 @@
         state.productsHasMore = snap.docs.length === pageSize;
         state.products = reset ? list : [...state.products, ...list];
       } catch (err) {
-        // Fallback query without composite index if index still building
-        try {
-          const q2 = query(
-            collection(db, 'products'),
-            where('active', '==', true),
-            where('published', '==', true),
-            limit(100)
-          );
-          const snap2 = await getDocs(q2);
-          state.products = snap2.docs.map((d) => ({ id: d.id, ...d.data() }));
-          state.productsHasMore = false;
-        } catch (e2) {
-          console.warn('Products load error:', e2);
+        if (isQuotaExceededError(err)) {
+          state.quotaExceeded = true;
+        } else {
+          // Fallback query without composite index if index still building
+          try {
+            const q2 = query(
+              collection(db, 'products'),
+              where('active', '==', true),
+              where('published', '==', true),
+              limit(24)
+            );
+            const snap2 = await getDocs(q2);
+            state.products = snap2.docs.map((d) => ({ id: d.id, ...d.data() }));
+            state.productsHasMore = false;
+          } catch (e2) {
+            if (isQuotaExceededError(e2)) state.quotaExceeded = true;
+            console.warn('Products load error:', e2);
+          }
         }
       }
       renderMobileDrawerCategories();
@@ -5908,7 +6141,8 @@
           return tb - ta;
         });
         state.reviews = list;
-      } catch {
+      } catch (err) {
+        if (isQuotaExceededError(err)) state.quotaExceeded = true;
         state.reviews = [];
       }
     }
@@ -6076,11 +6310,35 @@
       `;
     }
 
+    function renderSkeletonProductGridHTML(count = 4) {
+      return `<div class="product-grid">${Array.from({ length: count }).map(() => `
+        <div class="skeleton-card" aria-hidden="true">
+          <div class="skeleton-img"></div>
+          <div class="skeleton-lines">
+            <div class="skeleton-line" style="width:76%;"></div>
+            <div class="skeleton-line" style="width:45%;"></div>
+            <div class="skeleton-line" style="width:100%;height:32px;margin-top:4px;"></div>
+          </div>
+        </div>
+      `).join('')}</div>`;
+    }
+
+    function getProductsEmptyStateHTML() {
+      if (state.catalogLoading) return renderSkeletonProductGridHTML(4);
+      if (state.quotaExceeded && state.products.length === 0) {
+        return `<div class="empty-state">${
+          state.lang === 'bn'
+            ? 'আজকের ফ্রি ডাটাবেস রিড কোটা পূর্ণ হয়েছে (দৈনিক কোটা রিসেট হওয়ার পর অথবা <code>catalog.json</code> যোগ করলে পণ্যগুলো দেখাবে)।'
+            : 'Daily free database read quota reached. Products will appear automatically after daily reset or when catalog.json is added.'
+        }</div>`;
+      }
+      return `<div class="empty-state">${t('empty_products')}</div>`;
+    }
+
     function renderProductSection(id, title, items, routeHref = '#shop') {
-      const emptyHtml = `<div class="empty-state">${t('empty_products')}</div>`;
       const gridHtml = items.length
         ? `<div class="product-grid">${items.slice(0, 8).map(renderProductCardHTML).join('')}</div>`
-        : emptyHtml;
+        : getProductsEmptyStateHTML();
       return `
         <section id="${esc(id)}" class="section-block">
           <div class="container">
@@ -7264,7 +7522,7 @@
             </aside>
 
             <div>
-              ${items.length ? `<div class="product-grid">${items.map(renderProductCardHTML).join('')}</div>` : `<div class="empty-state">${t('empty_products')}</div>`}
+              ${items.length ? `<div class="product-grid">${items.map(renderProductCardHTML).join('')}</div>` : getProductsEmptyStateHTML()}
               ${state.productsHasMore ? `
                 <div style="text-align:center;margin-top:24px;">
                   <button type="button" id="catalog-load-more" class="btn btn-outline">${t('load_more')}</button>
@@ -10589,7 +10847,10 @@
       document.getElementById('admin-app').classList.remove('hidden');
       renderCompareDock();
       updateAdminFirebaseSyncBanner();
-      startAdminRealtimeListeners();
+      if (!state.quotaExceeded) {
+        startAdminRealtimeListeners();
+        loadAdminCollections({ force: !state.adminLoadedOnce });
+      }
       renderAdminTab(state.adminTab || 'overview');
     }
 
@@ -10991,20 +11252,27 @@
       }
     }
 
-    async function loadAdminCollections() {
+    async function loadAdminCollections({ force = false } = {}) {
+      if (!force && state.adminLoadedOnce && Date.now() - Number(state.adminLastFetchedAt || 0) < 180000) {
+        return;
+      }
       try {
         const [pSnap, cSnap, bSnap, cpSnap, rSnap, uSnap, logSnap, notifSnap, subSnap, bcSnap] = await Promise.allSettled([
-          getDocs(query(collection(db, 'products'), orderBy('createdAt', 'desc'))),
-          getDocs(query(collection(db, 'categories'), orderBy('order', 'asc'))),
-          getDocs(query(collection(db, 'banners'), orderBy('order', 'asc'))),
-          getDocs(collection(db, 'coupons')),
-          getDocs(query(collection(db, 'reviews'), orderBy('createdAt', 'desc'))),
-          getDocs(collection(db, 'users')),
-          getDocs(query(collection(db, 'inventoryLogs'), orderBy('createdAt', 'desc'), limit(100))),
-          getDocs(query(collection(db, 'notifications'), where('userId', '==', 'admin'), limit(100))),
-          getDocs(query(collection(db, 'newsletter_subscribers'), orderBy('createdAt', 'desc'), limit(500))),
-          getDocs(query(collection(db, 'newsletter_broadcasts'), orderBy('updatedAt', 'desc'), limit(50)))
+          getDocs(query(collection(db, 'products'), orderBy('createdAt', 'desc'), limit(150))),
+          getDocs(query(collection(db, 'categories'), orderBy('order', 'asc'), limit(100))),
+          getDocs(query(collection(db, 'banners'), orderBy('order', 'asc'), limit(30))),
+          getDocs(query(collection(db, 'coupons'), limit(50))),
+          getDocs(query(collection(db, 'reviews'), orderBy('createdAt', 'desc'), limit(80))),
+          getDocs(query(collection(db, 'users'), limit(150))),
+          getDocs(query(collection(db, 'inventoryLogs'), orderBy('createdAt', 'desc'), limit(60))),
+          getDocs(query(collection(db, 'notifications'), where('userId', '==', 'admin'), limit(50))),
+          getDocs(query(collection(db, 'newsletter_subscribers'), orderBy('createdAt', 'desc'), limit(250))),
+          getDocs(query(collection(db, 'newsletter_broadcasts'), orderBy('updatedAt', 'desc'), limit(30)))
         ]);
+        const allResults = [pSnap, cSnap, bSnap, cpSnap, rSnap, uSnap, logSnap, notifSnap, subSnap, bcSnap];
+        if (allResults.some((r) => r.status === 'rejected' && isQuotaExceededError(r.reason))) {
+          state.quotaExceeded = true;
+        }
         if (pSnap.status === 'fulfilled') state.adminProducts = pSnap.value.docs.map((d) => ({ id: d.id, ...d.data() }));
         if (cSnap.status === 'fulfilled') state.adminCategories = cSnap.value.docs.map((d) => ({ id: d.id, ...d.data() }));
         if (bSnap.status === 'fulfilled') state.adminBanners = bSnap.value.docs.map((d) => ({ id: d.id, ...d.data() }));
@@ -11023,9 +11291,12 @@
         }
         if (subSnap.status === 'fulfilled') state.adminSubscribers = subSnap.value.docs.map((d) => ({ id: d.id, ...d.data() }));
         if (bcSnap.status === 'fulfilled') state.adminBroadcasts = bcSnap.value.docs.map((d) => ({ id: d.id, ...d.data() }));
+        state.adminLoadedOnce = true;
+        state.adminLastFetchedAt = Date.now();
         updateAdminStockAlertIndicators();
         updateAdminNewsletterBadge();
       } catch (err) {
+        if (isQuotaExceededError(err)) state.quotaExceeded = true;
         console.warn('Admin collections load:', err);
       }
     }
@@ -11051,7 +11322,7 @@
       state.adminTab = target;
       document.querySelectorAll('[data-admin-tab]').forEach((b) => b.classList.toggle('active', b.getAttribute('data-admin-tab') === target));
       document.getElementById('admin-view-title').textContent = target === 'inventory' ? 'Inventory' : 'Orders';
-      await loadAdminCollections();
+      if (!state.adminLoadedOnce) await loadAdminCollections();
       renderAdminTab(target);
     });
 
@@ -11075,7 +11346,9 @@
         document.querySelectorAll('[data-admin-tab]').forEach((b) => b.classList.toggle('active', b === btn));
         document.getElementById('admin-view-title').textContent = btn.textContent.replace(/^[0-9]+\.\s*/, '').trim();
         closeAdminSidebar();
-        await loadAdminCollections();
+        if (!state.adminLoadedOnce && !state.quotaExceeded) {
+          await loadAdminCollections();
+        }
         renderAdminTab(tab);
       });
     });
@@ -11182,6 +11455,17 @@
         const lowStockEntries = getBelowThresholdProducts(prods);
 
         host.innerHTML = `
+          <div class="panel-box" style="margin-bottom:16px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;background:#f8fafc;">
+            <div style="font-size:12.5px;line-height:1.5;">
+              <strong>Free Unlimited Boost Mode:</strong>
+              ${state.catalogSource ? `<span class="mono" style="background:#e2e8f0;padding:2px 6px;border-radius:4px;">${esc(state.catalogSource)}</span>` : 'Ready'}
+              &bull; ${state.lang === 'bn' ? 'GitHub Pages বা কাস্টম হোস্টিংয়ে ০ ডাটাবেস রিডে আনলিমিটেড ভিজিটর চালাতে <code>catalog.json</code> ডাউনলোড করুন।' : 'Download <code>catalog.json</code> for 0-DB-read unlimited traffic on static hosting.'}
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button type="button" id="ov-download-catalog-btn" class="btn btn-primary btn-sm">Download catalog.json</button>
+              <button type="button" id="ov-sync-refresh-btn" class="btn btn-outline btn-sm">Refresh DB Data</button>
+            </div>
+          </div>
           <div class="kpi-grid">
             <div class="kpi-card"><div class="kpi-label">Total Revenue</div><div class="kpi-value">${formatPrice(totalRevenue)}</div></div>
             <div class="kpi-card"><div class="kpi-label">Today's Revenue</div><div class="kpi-value">${formatPrice(todayRevenue)}</div></div>
@@ -11234,6 +11518,15 @@
             </div>
           </div>
         `;
+        document.getElementById('ov-download-catalog-btn')?.addEventListener('click', () => downloadStaticCatalogJson());
+        document.getElementById('ov-sync-refresh-btn')?.addEventListener('click', async () => {
+          state.quotaExceeded = false;
+          await loadAdminCollections({ force: true });
+          await loadStorefrontCatalogZeroRead();
+          await syncPublicStorefrontCache();
+          renderAdminTab('overview');
+          showToast('Storefront & admin data refreshed', 'success');
+        });
       } else if (tab === 'products') {
         const list = state.adminProducts;
         host.innerHTML = `
@@ -11872,8 +12165,9 @@
             showToast(state.lang === 'bn' ? 'পণ্যটি সফলভাবে আপলোড ও পাবলিশ হয়েছে!' : 'Product successfully uploaded & published!', 'success');
             editingProductId = null;
             editorProductImages = [];
-            await loadAdminCollections();
+            await loadAdminCollections({ force: true });
             await loadProducts(true);
+            await syncPublicStorefrontCache();
             await evaluateStockAlerts([productDoc], { onlyProductIds: [pid], forceNotify: Number(productDoc.stock || 0) < getEffectiveStockThreshold(productDoc) });
             state.adminTab = 'products';
             renderAdminTab('products');
@@ -11930,8 +12224,9 @@
             });
             await batch.commit();
             showToast('16 categories seeded!', 'success');
-            await loadAdminCollections();
+            await loadAdminCollections({ force: true });
             await loadCategories();
+            await syncPublicStorefrontCache();
             renderAdminTab('categories');
           } catch (err) {
             showToast(formatFirebaseAdminError(err), 'error');
@@ -12544,8 +12839,9 @@
               updatedAt: serverTimestamp()
             });
             showToast('Banner saved!', 'success');
-            await loadAdminCollections();
+            await loadAdminCollections({ force: true });
             await loadBanners();
+            await syncPublicStorefrontCache();
             renderAdminTab('banners');
           } catch (err) { showToast(formatFirebaseAdminError(err), 'error'); }
         });
@@ -12679,6 +12975,22 @@
             </div>
             <button type="submit" class="btn btn-primary" style="align-self:flex-start;">Save Website Settings</button>
           </form>
+          <div class="panel-box" style="max-width:740px;display:flex;flex-direction:column;gap:12px;margin-bottom:18px;">
+            <h3 style="margin:0;">Free Unlimited Mode (<code>catalog.json</code>) &amp; Store Backup</h3>
+            <p style="margin:0;font-size:12.5px;color:var(--text-secondary);line-height:1.55;">
+              ${state.lang === 'bn'
+                ? 'ফ্রি ডাটাবেসে আনলিমিটেড Facebook Boost / কাস্টমার ভিজিট সামলাতে চাইলে নিচের <strong>Download catalog.json</strong> বাটনে ক্লিক করে ফাইলটি আপনার GitHub Pages (<code>sohel9011.github.io</code>) ফোল্ডারে <code>index.html</code>-এর পাশে আপলোড করুন—তাহলে ভিজিটররা <strong>০টা ডাটাবেস রিডে</strong> সব পণ্য দেখতে পাবে।'
+                : 'To handle unlimited Facebook Boost traffic completely free with 0 database reads on static hosting (GitHub Pages), download <code>catalog.json</code> and place it next to <code>index.html</code>.'}
+            </p>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+              <button type="button" id="sw-dl-catalog-btn" class="btn btn-primary btn-sm">Download catalog.json (0 DB Reads)</button>
+              <button type="button" id="sw-dl-backup-btn" class="btn btn-outline btn-sm">Download Full Backup (.json)</button>
+              <label class="btn btn-outline btn-sm" style="cursor:pointer;">
+                Import / Restore Backup (.json)
+                <input type="file" id="sw-import-backup-file" accept=".json,application/json" style="display:none;" />
+              </label>
+            </div>
+          </div>
           <div class="panel-box" style="max-width:740px;display:flex;flex-direction:column;gap:12px;">
             <h3 style="margin:0;">Firebase Connection, Diagnostics &amp; Authorized Domain Setup</h3>
             <p style="margin:0;font-size:12px;color:var(--text-muted);line-height:1.5;">
@@ -12708,6 +13020,9 @@
             </div>
           </div>
         `;
+        document.getElementById('sw-dl-catalog-btn')?.addEventListener('click', () => downloadStaticCatalogJson());
+        document.getElementById('sw-dl-backup-btn')?.addEventListener('click', () => downloadFullStoreBackupJson());
+        document.getElementById('sw-import-backup-file')?.addEventListener('change', handleBackupFileImport);
         document.getElementById('adm-settings-web-form').addEventListener('submit', async (e) => {
           e.preventDefault();
           const homepageSections = {};
@@ -13089,12 +13404,105 @@
         await setDoc(doc(db, 'settings', 'public'), cleanPayload);
         state.settings = { ...state.settings, ...partial };
         applyDynamicBranding();
+        await syncPublicStorefrontCache();
         if (partial.socialPosts !== undefined || partial.tiktokUrl !== undefined || partial.instagramUrl !== undefined) {
           fetchLatestSocialPosts({ forceRefresh: true }).catch(() => {});
         }
         showToast('Settings saved & synced!', 'success');
       } catch (err) {
         showToast(formatFirebaseAdminError(err, 'Settings save failed'), 'error');
+      }
+    }
+
+    function downloadJsonBlob(filename, dataObj) {
+      const blob = new Blob([JSON.stringify(dataObj, null, 2)], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    function downloadStaticCatalogJson() {
+      const payload = buildPublicCatalogSnapshotPayload();
+      downloadJsonBlob('catalog.json', payload);
+      showToast(
+        state.lang === 'bn'
+          ? `catalog.json ডাউনলোড হয়েছে (${payload.products.length}টি পণ্য)। এটি index.html-এর পাশে আপলোড করলে ০টা DB Read খরচ হবে!`
+          : `catalog.json downloaded (${payload.products.length} products) for 0-DB-read static hosting.`,
+        'success'
+      );
+    }
+
+    function downloadFullStoreBackupJson() {
+      const backup = {
+        exportedAt: new Date().toISOString(),
+        settings: state.settings,
+        categories: state.adminCategories.length ? state.adminCategories : state.categories,
+        banners: state.adminBanners.length ? state.adminBanners : state.banners,
+        products: state.adminProducts.length ? state.adminProducts : state.products,
+        reviews: state.adminReviews.length ? state.adminReviews : state.reviews,
+        coupons: state.adminCoupons || [],
+        orders: state.adminOrders || []
+      };
+      downloadJsonBlob(`ms-fashion-backup-${new Date().toISOString().slice(0, 10)}.json`, backup);
+      showToast(`Backup downloaded (${backup.products.length} products)!`, 'success');
+    }
+
+    async function handleBackupFileImport(e) {
+      const file = e.target?.files?.[0];
+      if (!file) return;
+      try {
+        const text = await file.text();
+        const parsed = JSON.parse(text);
+        if (!parsed || typeof parsed !== 'object') throw new Error('Invalid JSON backup file');
+        applyPublicCatalogPayload(parsed, 'imported-backup');
+        if (Array.isArray(parsed.products) && parsed.products.length) {
+          state.adminProducts = parsed.products;
+        }
+        if (Array.isArray(parsed.categories) && parsed.categories.length) {
+          state.adminCategories = parsed.categories;
+        }
+        if (Array.isArray(parsed.banners)) {
+          state.adminBanners = parsed.banners;
+        }
+        writePublicCatalogLocalCache();
+        await syncPublicStorefrontCache();
+
+        if (!state.quotaExceeded && isFirebaseAdminUser()) {
+          const batch = writeBatch(db);
+          let count = 0;
+          for (const p of (parsed.products || []).slice(0, 150)) {
+            if (p?.id) {
+              batch.set(doc(db, 'products', p.id), { ...p, updatedAt: serverTimestamp() }, { merge: true });
+              count++;
+            }
+          }
+          for (const c of (parsed.categories || []).slice(0, 100)) {
+            if (c?.id) {
+              batch.set(doc(db, 'categories', c.id), { ...c, updatedAt: serverTimestamp() }, { merge: true });
+              count++;
+            }
+          }
+          for (const b of (parsed.banners || []).slice(0, 30)) {
+            if (b?.id) {
+              batch.set(doc(db, 'banners', b.id), { ...b, updatedAt: serverTimestamp() }, { merge: true });
+              count++;
+            }
+          }
+          if (count > 0 && count <= 450) {
+            await batch.commit().catch(() => {});
+          }
+        }
+        renderAdminTab(state.adminTab || 'settings');
+        showToast(`Restored ${(parsed.products || []).length} products & synced cache!`, 'success');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Backup import failed', 'error');
+      } finally {
+        e.target.value = '';
       }
     }
 
@@ -13703,8 +14111,9 @@
           });
           document.getElementById('admin-modal').classList.add('hidden');
           showToast('Category saved!', 'success');
-          await loadAdminCollections();
+          await loadAdminCollections({ force: true });
           await loadCategories();
+          await syncPublicStorefrontCache();
           renderAdminTab('categories');
         } catch (err) { showToast(formatFirebaseAdminError(err), 'error'); }
       });
@@ -14381,8 +14790,9 @@
           await deleteDoc(doc(db, 'products', pid));
           await deleteDoc(doc(db, 'product_private', pid)).catch(() => {});
           showToast('Product deleted', 'success');
-          await loadAdminCollections();
+          await loadAdminCollections({ force: true });
           await loadProducts(true);
+          await syncPublicStorefrontCache();
           renderAdminTab('products');
         } catch (err) { showToast(formatFirebaseAdminError(err), 'error'); }
         return;
@@ -14397,8 +14807,9 @@
           await ensureFirebaseAdminSession();
           await deleteDoc(doc(db, 'categories', delCat.getAttribute('data-del-cat')));
           showToast('Category deleted');
-          await loadAdminCollections();
+          await loadAdminCollections({ force: true });
           await loadCategories();
+          await syncPublicStorefrontCache();
           renderAdminTab('categories');
         } catch (err) { showToast(formatFirebaseAdminError(err), 'error'); }
         return;
@@ -14516,7 +14927,8 @@
           const [rid, status] = revStatus.getAttribute('data-rev-status').split(':');
           await updateDoc(doc(db, 'reviews', rid), { status, updatedAt: serverTimestamp() });
           showToast(`Review ${status}`);
-          await Promise.all([loadAdminCollections(), loadApprovedReviews()]);
+          await Promise.all([loadAdminCollections({ force: true }), loadApprovedReviews()]);
+          await syncPublicStorefrontCache();
           renderAdminTab('reviews');
         } catch (err) { showToast(formatFirebaseAdminError(err), 'error'); }
         return;
@@ -14528,7 +14940,8 @@
           await ensureFirebaseAdminSession();
           await deleteDoc(doc(db, 'reviews', revDel.getAttribute('data-rev-del')));
           showToast('Review deleted');
-          await Promise.all([loadAdminCollections(), loadApprovedReviews()]);
+          await Promise.all([loadAdminCollections({ force: true }), loadApprovedReviews()]);
+          await syncPublicStorefrontCache();
           renderAdminTab('reviews');
         } catch (err) { showToast(formatFirebaseAdminError(err), 'error'); }
         return;
@@ -14540,8 +14953,9 @@
           await ensureFirebaseAdminSession();
           await deleteDoc(doc(db, 'banners', delBan.getAttribute('data-del-banner')));
           showToast('Banner deleted');
-          await loadAdminCollections();
+          await loadAdminCollections({ force: true });
           await loadBanners();
+          await syncPublicStorefrontCache();
           renderAdminTab('banners');
         } catch (err) { showToast(formatFirebaseAdminError(err), 'error'); }
         return;
@@ -14637,6 +15051,7 @@
     });
 
     async function bootstrapApp() {
+      state.catalogLoading = true;
       applyTranslations();
       renderMobileDrawerCategories();
       updateHeaderBadges();
@@ -14645,7 +15060,8 @@
       } catch (e) {
         console.warn('Initial render error:', e);
       }
-      await Promise.allSettled([loadSettings(), loadCategories(), loadBanners(), loadProducts(true), loadApprovedReviews()]);
+      await loadStorefrontCatalogZeroRead();
+      state.catalogLoading = false;
       applyTranslations();
       await handleRoute();
       appBootstrapped = true;
