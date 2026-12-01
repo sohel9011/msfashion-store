@@ -1031,6 +1031,540 @@ async function startServer() {
     return res.json({ ok: true, cachedAt: saved.cachedAt, productCount: (saved.products as unknown[]).length });
   });
 
+  // =========================================================================
+  // STEADFAST COURIER (PACKZY) SERVER-SIDE INTEGRATION
+  // =========================================================================
+  const STEADFAST_BASE_URL = 'https://portal.packzy.com/api/v1';
+  const STEADFAST_VAULT_FILE = path.resolve(process.cwd(), '.steadfast-vault.json');
+  const STEADFAST_DISPATCH_FILE = path.resolve(process.cwd(), '.steadfast-dispatches.json');
+  const STEADFAST_KEY_DERIVE = crypto.createHash('sha256').update(`${SESSION_SECRET}:steadfast-vault-v1`).digest();
+  const steadfastDispatchRateStore = new Map<string, { count: number; resetAt: number }>();
+
+  interface SteadfastVaultData {
+    enabled: boolean;
+    autoSendOnOrder: boolean;
+    defaultWeight: number;
+    iv?: string;
+    tag?: string;
+    encryptedSecrets?: string;
+    updatedAt?: string;
+  }
+
+  interface SteadfastSecrets {
+    apiKey: string;
+    secretKey: string;
+  }
+
+  interface SteadfastDispatchRecord {
+    orderId: string;
+    consignmentId: string;
+    trackingCode: string;
+    status: string;
+    codAmount: number;
+    dispatchedAt: string;
+    mode: 'auto' | 'manual';
+  }
+
+  function encryptSteadfastSecrets(secrets: SteadfastSecrets): { iv: string; tag: string; encryptedSecrets: string } {
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', STEADFAST_KEY_DERIVE, iv);
+    const jsonBuf = Buffer.from(JSON.stringify(secrets), 'utf8');
+    const enc = Buffer.concat([cipher.update(jsonBuf), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return {
+      iv: iv.toString('hex'),
+      tag: tag.toString('hex'),
+      encryptedSecrets: enc.toString('base64'),
+    };
+  }
+
+  function decryptSteadfastSecrets(vault: SteadfastVaultData): SteadfastSecrets | null {
+    if (!vault.iv || !vault.tag || !vault.encryptedSecrets) return null;
+    try {
+      const decipher = crypto.createDecipheriv('aes-256-gcm', STEADFAST_KEY_DERIVE, Buffer.from(vault.iv, 'hex'));
+      decipher.setAuthTag(Buffer.from(vault.tag, 'hex'));
+      const dec = Buffer.concat([
+        decipher.update(Buffer.from(vault.encryptedSecrets, 'base64')),
+        decipher.final(),
+      ]);
+      const parsed = JSON.parse(dec.toString('utf8')) as Partial<SteadfastSecrets>;
+      const apiKey = String(parsed?.apiKey || '').trim();
+      const secretKey = String(parsed?.secretKey || '').trim();
+      if (!apiKey || !secretKey) return null;
+      return { apiKey, secretKey };
+    } catch {
+      return null;
+    }
+  }
+
+  function readSteadfastVault(): SteadfastVaultData {
+    try {
+      if (fs.existsSync(STEADFAST_VAULT_FILE)) {
+        const parsed = JSON.parse(fs.readFileSync(STEADFAST_VAULT_FILE, 'utf8')) as Partial<SteadfastVaultData>;
+        return {
+          enabled: parsed.enabled !== false,
+          autoSendOnOrder: parsed.autoSendOnOrder !== false,
+          defaultWeight: Math.max(0.1, Math.min(50, Number(parsed.defaultWeight || 0.5))),
+          iv: typeof parsed.iv === 'string' ? parsed.iv : undefined,
+          tag: typeof parsed.tag === 'string' ? parsed.tag : undefined,
+          encryptedSecrets: typeof parsed.encryptedSecrets === 'string' ? parsed.encryptedSecrets : undefined,
+          updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : undefined,
+        };
+      }
+    } catch {
+      // ignore corrupted vault
+    }
+    return { enabled: true, autoSendOnOrder: true, defaultWeight: 0.5 };
+  }
+
+  function writeSteadfastVault(vault: SteadfastVaultData) {
+    try {
+      fs.writeFileSync(STEADFAST_VAULT_FILE, JSON.stringify(vault, null, 2));
+    } catch {
+      // ignore read-only disk environments
+    }
+  }
+
+  function getResolvedSteadfastConfig() {
+    const vault = readSteadfastVault();
+    const envApi = String(process.env.STEADFAST_API_KEY || '').trim();
+    const envSecret = String(process.env.STEADFAST_SECRET_KEY || '').trim();
+    if (envApi && envSecret) {
+      return {
+        apiKey: envApi,
+        secretKey: envSecret,
+        source: 'env' as const,
+        enabled: vault.enabled,
+        autoSendOnOrder: vault.autoSendOnOrder,
+        defaultWeight: vault.defaultWeight,
+        updatedAt: vault.updatedAt || '',
+      };
+    }
+    const decrypted = decryptSteadfastSecrets(vault);
+    return {
+      apiKey: decrypted?.apiKey || '',
+      secretKey: decrypted?.secretKey || '',
+      source: decrypted ? ('admin' as const) : ('none' as const),
+      enabled: vault.enabled,
+      autoSendOnOrder: vault.autoSendOnOrder,
+      defaultWeight: vault.defaultWeight,
+      updatedAt: vault.updatedAt || '',
+    };
+  }
+
+  function maskSecretValue(val: string): string {
+    const clean = String(val || '').trim();
+    if (!clean) return '';
+    if (clean.length <= 8) return `${clean.slice(0, 2)}••••`;
+    return `${clean.slice(0, 4)}••••${clean.slice(-4)}`;
+  }
+
+  function readSteadfastDispatches(): Record<string, SteadfastDispatchRecord> {
+    try {
+      if (fs.existsSync(STEADFAST_DISPATCH_FILE)) {
+        const parsed = JSON.parse(fs.readFileSync(STEADFAST_DISPATCH_FILE, 'utf8'));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsed as Record<string, SteadfastDispatchRecord>;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return {};
+  }
+
+  function saveSteadfastDispatch(record: SteadfastDispatchRecord) {
+    const current = readSteadfastDispatches();
+    current[record.orderId] = record;
+    const keys = Object.keys(current);
+    if (keys.length > 500) {
+      const sorted = keys.sort((a, b) => Date.parse(current[b].dispatchedAt || '') - Date.parse(current[a].dispatchedAt || ''));
+      for (const k of sorted.slice(500)) delete current[k];
+    }
+    try {
+      fs.writeFileSync(STEADFAST_DISPATCH_FILE, JSON.stringify(current, null, 2));
+    } catch {
+      // ignore
+    }
+  }
+
+  function normalizeBdPhone(raw: unknown): string {
+    let digits = String(raw || '').replace(/[^\d]/g, '');
+    if (digits.startsWith('880') && digits.length === 13) {
+      digits = `0${digits.slice(3)}`;
+    } else if (digits.startsWith('88') && digits.length === 13) {
+      digits = digits.slice(2);
+    } else if (digits.length === 10 && digits.startsWith('1')) {
+      digits = `0${digits}`;
+    }
+    return /^01[3-9]\d{8}$/.test(digits) ? digits : '';
+  }
+
+  function sanitizeSteadfastInvoice(raw: unknown): string {
+    return String(raw || '')
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]/g, '')
+      .slice(0, 50);
+  }
+
+  async function callSteadfastCreateOrder(
+    cfg: { apiKey: string; secretKey: string; defaultWeight: number },
+    payload: {
+      invoice: string;
+      recipientName: string;
+      recipientPhone: string;
+      recipientAddress: string;
+      codAmount: number;
+      note?: string;
+      itemQuantity?: number;
+      itemWeight?: number;
+    }
+  ) {
+    const body = {
+      invoice: payload.invoice,
+      recipient_name: payload.recipientName.slice(0, 100),
+      recipient_phone: payload.recipientPhone,
+      recipient_address: payload.recipientAddress.slice(0, 250),
+      cod_amount: Math.max(0, Math.round(Number(payload.codAmount || 0))),
+      note: String(payload.note || '').slice(0, 400),
+      item_quantity: Math.max(1, Math.floor(Number(payload.itemQuantity || 1))),
+      item_weight: Math.max(0.1, Math.min(50, Number(payload.itemWeight || cfg.defaultWeight || 0.5))),
+    };
+
+    const resp = await fetch(`${STEADFAST_BASE_URL}/create_order`, {
+      method: 'POST',
+      headers: {
+        'Api-Key': cfg.apiKey,
+        'Secret-Key': cfg.secretKey,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(12000),
+    });
+
+    const data = (await resp.json().catch(() => ({}))) as {
+      status?: number;
+      message?: string;
+      errors?: Record<string, string[]>;
+      consignment?: {
+        consignment_id?: number | string;
+        invoice?: string;
+        tracking_code?: string;
+        status?: string;
+      };
+    };
+
+    if (!resp.ok || (data.status && Number(data.status) >= 400) || !data.consignment) {
+      const firstErr = data.errors
+        ? Object.values(data.errors).flat().filter(Boolean)[0]
+        : '';
+      throw new Error(firstErr || data.message || `Steadfast API error (${resp.status})`);
+    }
+
+    return {
+      consignmentId: String(data.consignment.consignment_id || ''),
+      trackingCode: String(data.consignment.tracking_code || ''),
+      invoice: String(data.consignment.invoice || payload.invoice),
+      status: String(data.consignment.status || 'in_review'),
+    };
+  }
+
+  app.get('/api/admin/steadfast/config', async (req, res) => {
+    const isAuthorized = await verifyAdminRequest(req);
+    if (!isAuthorized) {
+      return res.status(403).json({ error: 'Unauthorized admin session' });
+    }
+    const cfg = getResolvedSteadfastConfig();
+    return res.json({
+      ok: true,
+      configured: Boolean(cfg.apiKey && cfg.secretKey),
+      source: cfg.source,
+      maskedApiKey: maskSecretValue(cfg.apiKey),
+      enabled: cfg.enabled,
+      autoSendOnOrder: cfg.autoSendOnOrder,
+      defaultWeight: cfg.defaultWeight,
+      updatedAt: cfg.updatedAt,
+      dispatches: readSteadfastDispatches(),
+    });
+  });
+
+  app.post('/api/admin/steadfast/config', async (req, res) => {
+    const isAuthorized = await verifyAdminRequest(req);
+    if (!isAuthorized) {
+      return res.status(403).json({ error: 'Unauthorized admin session' });
+    }
+    const existingVault = readSteadfastVault();
+    const existingDecrypted = decryptSteadfastSecrets(existingVault);
+
+    const apiKeyInput = String(req.body?.apiKey || '').trim().slice(0, 200);
+    const secretKeyInput = String(req.body?.secretKey || '').trim().slice(0, 200);
+    const enabled = req.body?.enabled !== undefined ? Boolean(req.body.enabled) : existingVault.enabled;
+    const autoSendOnOrder = req.body?.autoSendOnOrder !== undefined ? Boolean(req.body.autoSendOnOrder) : existingVault.autoSendOnOrder;
+    const rawWeight = Number(req.body?.defaultWeight ?? existingVault.defaultWeight ?? 0.5);
+    const defaultWeight = Number.isFinite(rawWeight) ? Math.max(0.1, Math.min(50, rawWeight)) : 0.5;
+
+    const nextApiKey = apiKeyInput || existingDecrypted?.apiKey || '';
+    const nextSecretKey = secretKeyInput || existingDecrypted?.secretKey || '';
+
+    const nextVault: SteadfastVaultData = {
+      enabled,
+      autoSendOnOrder,
+      defaultWeight,
+      updatedAt: new Date().toISOString(),
+    };
+
+    if (nextApiKey && nextSecretKey) {
+      const enc = encryptSteadfastSecrets({ apiKey: nextApiKey, secretKey: nextSecretKey });
+      nextVault.iv = enc.iv;
+      nextVault.tag = enc.tag;
+      nextVault.encryptedSecrets = enc.encryptedSecrets;
+    } else if (apiKeyInput || secretKeyInput) {
+      return res.status(400).json({ error: 'Both Steadfast Api-Key and Secret-Key are required.' });
+    }
+
+    writeSteadfastVault(nextVault);
+    const resolved = getResolvedSteadfastConfig();
+    return res.json({
+      ok: true,
+      configured: Boolean(resolved.apiKey && resolved.secretKey),
+      source: resolved.source,
+      maskedApiKey: maskSecretValue(resolved.apiKey),
+      enabled: resolved.enabled,
+      autoSendOnOrder: resolved.autoSendOnOrder,
+      defaultWeight: resolved.defaultWeight,
+    });
+  });
+
+  app.delete('/api/admin/steadfast/config', async (req, res) => {
+    const isAuthorized = await verifyAdminRequest(req);
+    if (!isAuthorized) {
+      return res.status(403).json({ error: 'Unauthorized admin session' });
+    }
+    const existingVault = readSteadfastVault();
+    writeSteadfastVault({
+      enabled: existingVault.enabled,
+      autoSendOnOrder: existingVault.autoSendOnOrder,
+      defaultWeight: existingVault.defaultWeight,
+      updatedAt: new Date().toISOString(),
+    });
+    return res.json({ ok: true });
+  });
+
+  app.post('/api/admin/steadfast/test', async (req, res) => {
+    const isAuthorized = await verifyAdminRequest(req);
+    if (!isAuthorized) {
+      return res.status(403).json({ error: 'Unauthorized admin session' });
+    }
+    const cfg = getResolvedSteadfastConfig();
+    const apiKey = String(req.body?.apiKey || '').trim() || cfg.apiKey;
+    const secretKey = String(req.body?.secretKey || '').trim() || cfg.secretKey;
+    if (!apiKey || !secretKey) {
+      return res.status(400).json({ error: 'Steadfast Api-Key and Secret-Key are not configured yet.' });
+    }
+    try {
+      const resp = await fetch(`${STEADFAST_BASE_URL}/get_balance`, {
+        method: 'GET',
+        headers: {
+          'Api-Key': apiKey,
+          'Secret-Key': secretKey,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(10000),
+      });
+      const data = (await resp.json().catch(() => ({}))) as { status?: number; current_balance?: number; message?: string };
+      if (!resp.ok || (data.status && Number(data.status) >= 400)) {
+        return res.status(502).json({ error: data.message || `Steadfast auth failed (${resp.status})` });
+      }
+      return res.json({
+        ok: true,
+        currentBalance: Number(data.current_balance ?? 0),
+        message: 'Connected to Steadfast Courier API successfully.',
+      });
+    } catch (err) {
+      return res.status(502).json({ error: err instanceof Error ? err.message : 'Unable to reach Steadfast API' });
+    }
+  });
+
+  app.post('/api/admin/steadfast/create-order', async (req, res) => {
+    const isAuthorized = await verifyAdminRequest(req);
+    if (!isAuthorized) {
+      return res.status(403).json({ error: 'Unauthorized admin session' });
+    }
+    const cfg = getResolvedSteadfastConfig();
+    if (!cfg.apiKey || !cfg.secretKey) {
+      return res.status(400).json({ error: 'Steadfast Api-Key and Secret-Key are not configured. Set them in Shipping Settings.' });
+    }
+
+    const invoice = sanitizeSteadfastInvoice(req.body?.orderId || req.body?.invoice);
+    const recipientName = String(req.body?.recipientName || '').trim().slice(0, 100);
+    const recipientPhone = normalizeBdPhone(req.body?.recipientPhone);
+    const recipientAddress = String(req.body?.recipientAddress || '').trim().slice(0, 250);
+    const codAmount = Math.max(0, Math.round(Number(req.body?.codAmount ?? 0)));
+    const note = String(req.body?.note || '').trim().slice(0, 400);
+    const itemQuantity = Math.max(1, Math.floor(Number(req.body?.itemQuantity || 1)));
+
+    if (!invoice || !recipientName || !recipientPhone || !recipientAddress) {
+      return res.status(400).json({ error: 'Valid Order ID, Recipient Name, 11-digit BD Phone (01XXXXXXXXX), and Address are required.' });
+    }
+
+    const existing = readSteadfastDispatches()[invoice];
+    if (existing && !req.body?.force) {
+      return res.json({ ok: true, alreadyDispatched: true, consignment: existing });
+    }
+
+    try {
+      const consignment = await callSteadfastCreateOrder(cfg, {
+        invoice,
+        recipientName,
+        recipientPhone,
+        recipientAddress,
+        codAmount,
+        note,
+        itemQuantity,
+      });
+      const record: SteadfastDispatchRecord = {
+        orderId: invoice,
+        consignmentId: consignment.consignmentId,
+        trackingCode: consignment.trackingCode,
+        status: consignment.status,
+        codAmount,
+        dispatchedAt: new Date().toISOString(),
+        mode: 'manual',
+      };
+      saveSteadfastDispatch(record);
+      return res.json({ ok: true, consignment: record });
+    } catch (err) {
+      return res.status(502).json({ error: err instanceof Error ? err.message : 'Steadfast dispatch failed' });
+    }
+  });
+
+  app.get('/api/admin/steadfast/status/:invoice', async (req, res) => {
+    const isAuthorized = await verifyAdminRequest(req);
+    if (!isAuthorized) {
+      return res.status(403).json({ error: 'Unauthorized admin session' });
+    }
+    const cfg = getResolvedSteadfastConfig();
+    if (!cfg.apiKey || !cfg.secretKey) {
+      return res.status(400).json({ error: 'Steadfast credentials are not configured.' });
+    }
+    const invoice = sanitizeSteadfastInvoice(req.params.invoice);
+    if (!invoice) {
+      return res.status(400).json({ error: 'Valid invoice / order ID is required' });
+    }
+    try {
+      const resp = await fetch(`${STEADFAST_BASE_URL}/status_by_invoice/${encodeURIComponent(invoice)}`, {
+        method: 'GET',
+        headers: {
+          'Api-Key': cfg.apiKey,
+          'Secret-Key': cfg.secretKey,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(10000),
+      });
+      const data = (await resp.json().catch(() => ({}))) as { status?: number; delivery_status?: string; message?: string };
+      if (!resp.ok || (data.status && Number(data.status) >= 400)) {
+        return res.status(502).json({ error: data.message || `Steadfast status error (${resp.status})` });
+      }
+      const existing = readSteadfastDispatches()[invoice];
+      if (existing && data.delivery_status) {
+        saveSteadfastDispatch({ ...existing, status: String(data.delivery_status) });
+      }
+      return res.json({ ok: true, invoice, deliveryStatus: String(data.delivery_status || 'unknown') });
+    } catch (err) {
+      return res.status(502).json({ error: err instanceof Error ? err.message : 'Failed to fetch Steadfast status' });
+    }
+  });
+
+  app.post('/api/steadfast/auto-dispatch', async (req, res) => {
+    const cfg = getResolvedSteadfastConfig();
+    if (!cfg.enabled || !cfg.autoSendOnOrder || !cfg.apiKey || !cfg.secretKey) {
+      return res.json({ ok: true, skipped: true, reason: 'auto_dispatch_disabled' });
+    }
+
+    const clientIp = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'local').split(',')[0].trim();
+    const now = Date.now();
+    const rate = steadfastDispatchRateStore.get(clientIp);
+    if (rate && rate.resetAt > now && rate.count >= 6) {
+      return res.status(429).json({ error: 'Too many courier dispatch requests. Please wait a moment.' });
+    }
+    if (!rate || rate.resetAt <= now) {
+      steadfastDispatchRateStore.set(clientIp, { count: 1, resetAt: now + 10 * 60 * 1000 });
+    } else {
+      rate.count += 1;
+    }
+
+    const invoice = sanitizeSteadfastInvoice(req.body?.orderId);
+    const recipientName = String(req.body?.recipientName || '').trim().slice(0, 100);
+    const recipientPhone = normalizeBdPhone(req.body?.recipientPhone);
+    const recipientAddress = String(req.body?.recipientAddress || '').trim().slice(0, 250);
+    const paymentMethod = String(req.body?.paymentMethod || 'Cash on Delivery');
+    const finalTotal = Math.max(0, Math.round(Number(req.body?.finalTotal ?? 0)));
+    const codAmount = paymentMethod === 'Cash on Delivery' ? finalTotal : 0;
+    const note = String(req.body?.note || '').trim().slice(0, 400);
+    const itemQuantity = Math.max(1, Math.floor(Number(req.body?.itemQuantity || 1)));
+
+    if (!invoice || !recipientName || !recipientPhone || !recipientAddress) {
+      return res.status(400).json({ error: 'Invalid order payload for Steadfast dispatch' });
+    }
+
+    // Deduplicate: never dispatch the same orderId twice
+    const existing = readSteadfastDispatches()[invoice];
+    if (existing) {
+      return res.json({ ok: true, dispatched: true, alreadyDispatched: true, consignment: existing });
+    }
+
+    // Verify order_tracking/{orderId} actually exists in Firestore before dispatching
+    const { projectId, databaseId, apiKey: fbApiKey } = getFirebaseProjectInfo();
+    if (projectId) {
+      try {
+        const trackUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/order_tracking/${encodeURIComponent(invoice)}${fbApiKey ? `?key=${encodeURIComponent(fbApiKey)}` : ''}`;
+        const trResp = await fetch(trackUrl, { signal: AbortSignal.timeout(6000) });
+        if (trResp.status === 404 || trResp.status === 403) {
+          return res.status(403).json({ error: 'Order could not be verified in database.' });
+        }
+        if (trResp.ok) {
+          const trJson = (await trResp.json().catch(() => null)) as { fields?: Record<string, unknown> } | null;
+          if (trJson?.fields) {
+            const decoded = decodeFirestoreFields(trJson.fields);
+            if (Math.round(Number(decoded.finalTotal || 0)) !== finalTotal) {
+              return res.status(400).json({ error: 'Order total mismatch.' });
+            }
+          }
+        }
+      } catch {
+        // Proceed if verification endpoint transiently timed out
+      }
+    }
+
+    try {
+      const consignment = await callSteadfastCreateOrder(cfg, {
+        invoice,
+        recipientName,
+        recipientPhone,
+        recipientAddress,
+        codAmount,
+        note,
+        itemQuantity,
+      });
+      const record: SteadfastDispatchRecord = {
+        orderId: invoice,
+        consignmentId: consignment.consignmentId,
+        trackingCode: consignment.trackingCode,
+        status: consignment.status,
+        codAmount,
+        dispatchedAt: new Date().toISOString(),
+        mode: 'auto',
+      };
+      saveSteadfastDispatch(record);
+      return res.json({ ok: true, dispatched: true, consignment: record });
+    } catch (err) {
+      return res.status(502).json({ error: err instanceof Error ? err.message : 'Steadfast auto-dispatch failed' });
+    }
+  });
+
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
     const vite = await createViteServer({

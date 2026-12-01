@@ -278,6 +278,8 @@
         "homepageSections": { "type": "object" },
         "socialPosts": { "type": "array" },
         "stockAlertConfig": { "type": "object" },
+        "steadfastRelayUrl": { "type": "string", "maxLength": 300 },
+        "steadfastAutoSend": { "type": "boolean" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["brandName", "logoUrl", "whatsappNumber", "updatedAt"]

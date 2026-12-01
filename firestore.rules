@@ -314,7 +314,8 @@ service cloud.firestore {
           'defaultLanguage', 'guestCheckoutEnabled', 'minOrderValue', 'dhakaDeliveryCharge',
           'outsideDhakaDeliveryCharge', 'freeDeliveryThreshold', 'dhakaDeliveryEstimate',
           'outsideDhakaDeliveryEstimate', 'defaultCourier', 'districtCharges',
-          'paymentMethods', 'homepageSections', 'socialPosts', 'stockAlertConfig', 'updatedAt'
+          'paymentMethods', 'homepageSections', 'socialPosts', 'stockAlertConfig',
+          'steadfastRelayUrl', 'steadfastAutoSend', 'updatedAt'
         ]) &&
         isNonEmptyString(data.brandName, 100) &&
         isOptionalString(data.logoUrl, 250000) &&
@@ -326,6 +327,8 @@ service cloud.firestore {
           (!('defaultThreshold' in data.stockAlertConfig) || (data.stockAlertConfig.defaultThreshold is number && data.stockAlertConfig.defaultThreshold >= 0)) &&
           (!('alertEmail' in data.stockAlertConfig) || isOptionalString(data.stockAlertConfig.alertEmail, 160))
         )) &&
+        (!('steadfastRelayUrl' in data) || isOptionalString(data.steadfastRelayUrl, 300)) &&
+        (!('steadfastAutoSend' in data) || data.steadfastAutoSend is bool) &&
         data.updatedAt == request.time;
     }
 

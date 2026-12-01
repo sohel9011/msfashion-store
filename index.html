@@ -4701,6 +4701,285 @@
     }
     let CLOUD_FUNCTIONS_BASE = getCloudFunctionsBase();
 
+    function normalizeSteadfastRelayUrl(raw) {
+      const s = String(raw || '').trim().replace(/\/+$/, '');
+      if (!s) return '';
+      try {
+        const u = new URL(s);
+        const isHttps = u.protocol === 'https:';
+        const isLocal = u.protocol === 'http:' && (u.hostname === 'localhost' || u.hostname === '127.0.0.1');
+        if (!isHttps && !isLocal) return '';
+        return `${u.origin}${u.pathname}`.replace(/\/+$/, '').slice(0, 300);
+      } catch {
+        return '';
+      }
+    }
+
+    function getSteadfastRelayBase() {
+      const fromSettings = normalizeSteadfastRelayUrl(state.settings?.steadfastRelayUrl || '');
+      if (fromSettings) return fromSettings;
+      return normalizeSteadfastRelayUrl(localStorage.getItem('msf_steadfast_relay_url') || '');
+    }
+
+    function getSteadfastApiUrl(endpointPath) {
+      const base = getSteadfastRelayBase();
+      return base ? `${base}${endpointPath}` : endpointPath;
+    }
+
+    function getSteadfastWorkerSource() {
+      const fbProj = String(firebaseConfig?.projectId || 'turing-reducer-k5v9p');
+      const fbDb = String(firebaseConfig?.firestoreDatabaseId || 'ai-studio-4e898927-dbee-4c10-bb58-4d76b9b84288');
+      const adminMail = String(BOOTSTRAP_ADMIN_EMAIL || 'sohel901190@gmail.com');
+      return `/**
+ * MS FASHION - Free Cloudflare Worker Relay for Steadfast Courier (Packzy API v1)
+ * Required Cloudflare Worker Secrets (Settings -> Variables and Secrets -> Add -> Secret):
+ *   STEADFAST_API_KEY    = Your Steadfast Api-Key
+ *   STEADFAST_SECRET_KEY = Your Steadfast Secret-Key
+ */
+const STEADFAST_BASE_URL = 'https://portal.packzy.com/api/v1';
+const FIREBASE_PROJECT_ID = ${JSON.stringify(fbProj)};
+const FIRESTORE_DB_ID = ${JSON.stringify(fbDb)};
+const GOOGLE_JWK_URL = 'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
+const DEFAULT_ALLOWED_ORIGINS = [
+  'https://sohel9011.github.io',
+  'http://localhost:3000',
+  'http://127.0.0.1:3000'
+];
+
+function isAllowedOrigin(origin, env) {
+  if (!origin) return false;
+  const extra = String(env.ALLOWED_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean);
+  if (new Set([...DEFAULT_ALLOWED_ORIGINS, ...extra]).has(origin)) return true;
+  try {
+    const u = new URL(origin);
+    return u.protocol === 'https:' && (u.hostname.endsWith('.run.app') || u.hostname.endsWith('.github.io'));
+  } catch { return false; }
+}
+
+function corsHeaders(request, env) {
+  const origin = request.headers.get('Origin') || '';
+  const headers = {
+    'Vary': 'Origin',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-admin-session',
+    'Access-Control-Max-Age': '86400'
+  };
+  if (isAllowedOrigin(origin, env)) headers['Access-Control-Allow-Origin'] = origin;
+  return headers;
+}
+
+function jsonResponse(data, status, request, env) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { 'Content-Type': 'application/json; charset=utf-8', ...corsHeaders(request, env) }
+  });
+}
+
+function maskSecret(val) {
+  const s = String(val || '').trim();
+  if (!s) return '';
+  return s.length <= 8 ? s.slice(0, 2) + '****' : s.slice(0, 4) + '****' + s.slice(-4);
+}
+
+function normalizeBdPhone(raw) {
+  let d = String(raw || '').replace(/[^\\d]/g, '');
+  if (d.startsWith('880') && d.length >= 13) d = d.slice(2);
+  else if (d.startsWith('88') && d.length === 13) d = d.slice(2);
+  if (d.length === 10 && d.startsWith('1')) d = '0' + d;
+  return /^01[3-9]\\d{8}$/.test(d) ? d : '';
+}
+
+function sanitizeInvoice(raw) {
+  return String(raw || '').trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+}
+
+function b64UrlToBytes(b64url) {
+  const b64 = b64url.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (b64url.length % 4)) % 4);
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function verifyFirebaseAdmin(request, env) {
+  const auth = request.headers.get('Authorization') || '';
+  if (!auth.startsWith('Bearer ')) return { ok: false, error: 'Sign in with Google Admin account first' };
+  const parts = auth.slice(7).trim().split('.');
+  if (parts.length !== 3) return { ok: false, error: 'Invalid admin token' };
+  let header, payload;
+  try {
+    header = JSON.parse(new TextDecoder().decode(b64UrlToBytes(parts[0])));
+    payload = JSON.parse(new TextDecoder().decode(b64UrlToBytes(parts[1])));
+  } catch { return { ok: false, error: 'Malformed token' }; }
+  const now = Math.floor(Date.now() / 1000);
+  const projectId = String(env.FIREBASE_PROJECT_ID || FIREBASE_PROJECT_ID).trim();
+  const adminEmail = String(env.ADMIN_EMAIL || ${JSON.stringify(adminMail)}).trim().toLowerCase();
+  if (header.alg !== 'RS256' || !header.kid) return { ok: false, error: 'Unsupported token alg' };
+  if (payload.aud !== projectId || payload.iss !== 'https://securetoken.google.com/' + projectId) {
+    return { ok: false, error: 'Token project mismatch' };
+  }
+  if (typeof payload.exp !== 'number' || payload.exp <= now) return { ok: false, error: 'Admin session expired' };
+  if (payload.email_verified !== true || String(payload.email || '').toLowerCase() !== adminEmail) {
+    return { ok: false, error: 'Not authorized admin email' };
+  }
+  const jwkResp = await fetch(GOOGLE_JWK_URL, { cf: { cacheTtl: 3600, cacheEverything: true } });
+  const jwkSet = await jwkResp.json().catch(() => ({}));
+  const jwk = (jwkSet.keys || []).find((k) => k.kid === header.kid);
+  if (!jwk) return { ok: false, error: 'Signing key not found; sign in again' };
+  const key = await crypto.subtle.importKey('jwk', jwk, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']);
+  const valid = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', key, b64UrlToBytes(parts[2]), new TextEncoder().encode(parts[0] + '.' + parts[1]));
+  return valid ? { ok: true, email: payload.email } : { ok: false, error: 'Invalid signature' };
+}
+
+async function callSteadfastCreate(creds, payload) {
+  const resp = await fetch(STEADFAST_BASE_URL + '/create_order', {
+    method: 'POST',
+    headers: {
+      'Api-Key': creds.apiKey,
+      'Secret-Key': creds.secretKey,
+      'Content-Type': 'application/json',
+      'Accept': 'application/json'
+    },
+    body: JSON.stringify({
+      invoice: payload.invoice,
+      recipient_name: payload.recipientName,
+      recipient_phone: payload.recipientPhone,
+      recipient_address: payload.recipientAddress,
+      cod_amount: payload.codAmount,
+      note: payload.note || '',
+      item_quantity: payload.itemQuantity || 1,
+      item_weight: payload.itemWeight || 0.5,
+      delivery_type: 0
+    })
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || (data?.status && Number(data.status) !== 200)) {
+    throw new Error(String(data?.message || data?.error || 'Steadfast HTTP ' + resp.status));
+  }
+  const c = data?.consignment || data;
+  return {
+    orderId: payload.invoice,
+    consignmentId: String(c?.consignment_id || ''),
+    trackingCode: String(c?.tracking_code || ''),
+    status: String(c?.status || 'in_review'),
+    codAmount: payload.codAmount,
+    dispatchedAt: new Date().toISOString()
+  };
+}
+
+export default {
+  async fetch(request, env) {
+    if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders(request, env) });
+    const origin = request.headers.get('Origin') || '';
+    if (origin && !isAllowedOrigin(origin, env)) return jsonResponse({ error: 'Origin not allowed' }, 403, request, env);
+    const path = new URL(request.url).pathname.replace(/\\/+$/, '') || '/';
+    const configured = Boolean(String(env.STEADFAST_API_KEY || '').trim() && String(env.STEADFAST_SECRET_KEY || '').trim());
+    const creds = { apiKey: String(env.STEADFAST_API_KEY || '').trim(), secretKey: String(env.STEADFAST_SECRET_KEY || '').trim() };
+
+    if (path === '/' && request.method === 'GET') {
+      return jsonResponse({ ok: true, service: 'MS Fashion Steadfast Relay', configured }, 200, request, env);
+    }
+    if (path === '/api/admin/steadfast/config' && request.method === 'GET') {
+      const a = await verifyFirebaseAdmin(request, env);
+      if (!a.ok) return jsonResponse({ error: a.error }, 403, request, env);
+      return jsonResponse({
+        ok: true, configured, enabled: true, autoSendOnOrder: true,
+        defaultWeight: Number(env.STEADFAST_WEIGHT || 0.5), source: 'cloudflare-worker',
+        maskedApiKey: configured ? maskSecret(creds.apiKey) : '', dispatches: {}
+      }, 200, request, env);
+    }
+    if (path === '/api/admin/steadfast/test' && request.method === 'POST') {
+      const a = await verifyFirebaseAdmin(request, env);
+      if (!a.ok) return jsonResponse({ error: a.error }, 403, request, env);
+      const body = await request.json().catch(() => ({}));
+      const k = { apiKey: String(body.apiKey || creds.apiKey).trim(), secretKey: String(body.secretKey || creds.secretKey).trim() };
+      if (!k.apiKey || !k.secretKey) return jsonResponse({ error: 'Add STEADFAST_API_KEY & STEADFAST_SECRET_KEY in Cloudflare Worker Secrets.' }, 400, request, env);
+      const r = await fetch(STEADFAST_BASE_URL + '/get_balance', { headers: { 'Api-Key': k.apiKey, 'Secret-Key': k.secretKey, 'Accept': 'application/json' } });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || (d?.status && Number(d.status) !== 200)) return jsonResponse({ error: String(d?.message || 'Auth failed') }, 400, request, env);
+      return jsonResponse({ ok: true, currentBalance: Number(d?.current_balance ?? 0), message: 'Connected to Steadfast Courier via Cloudflare Worker!' }, 200, request, env);
+    }
+    if (path === '/api/admin/steadfast/create-order' && request.method === 'POST') {
+      const a = await verifyFirebaseAdmin(request, env);
+      if (!a.ok) return jsonResponse({ error: a.error }, 403, request, env);
+      if (!configured) return jsonResponse({ error: 'Worker Secrets not configured' }, 400, request, env);
+      const b = await request.json().catch(() => ({}));
+      const invoice = sanitizeInvoice(b.orderId);
+      const recipientName = String(b.recipientName || '').trim().slice(0, 100);
+      const recipientPhone = normalizeBdPhone(b.recipientPhone);
+      const recipientAddress = String(b.recipientAddress || '').trim().slice(0, 250);
+      if (!invoice || !recipientName || !recipientPhone || !recipientAddress) return jsonResponse({ error: 'Invalid order details or BD phone' }, 400, request, env);
+      try {
+        const c = await callSteadfastCreate(creds, {
+          invoice, recipientName, recipientPhone, recipientAddress,
+          codAmount: Math.max(0, Math.round(Number(b.codAmount || 0))),
+          itemQuantity: Math.max(1, Math.floor(Number(b.itemQuantity || 1))),
+          itemWeight: Number(env.STEADFAST_WEIGHT || 0.5),
+          note: String(b.note || '').trim().slice(0, 400)
+        });
+        return jsonResponse({ ok: true, consignment: { ...c, mode: 'manual' } }, 200, request, env);
+      } catch (err) { return jsonResponse({ error: err.message || 'Dispatch failed' }, 502, request, env); }
+    }
+    if (path.startsWith('/api/admin/steadfast/status/') && request.method === 'GET') {
+      const a = await verifyFirebaseAdmin(request, env);
+      if (!a.ok) return jsonResponse({ error: a.error }, 403, request, env);
+      if (!configured) return jsonResponse({ error: 'Worker Secrets not configured' }, 400, request, env);
+      const invoice = sanitizeInvoice(decodeURIComponent(path.slice('/api/admin/steadfast/status/'.length)));
+      if (!invoice) return jsonResponse({ error: 'Invalid invoice' }, 400, request, env);
+      const r = await fetch(STEADFAST_BASE_URL + '/status_by_invoice/' + encodeURIComponent(invoice), {
+        headers: { 'Api-Key': creds.apiKey, 'Secret-Key': creds.secretKey, 'Accept': 'application/json' }
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || (d?.status && Number(d.status) !== 200)) return jsonResponse({ error: String(d?.message || 'Status fetch failed') }, 400, request, env);
+      return jsonResponse({ ok: true, invoice, deliveryStatus: String(d?.delivery_status || 'unknown') }, 200, request, env);
+    }
+    if (path === '/api/steadfast/auto-dispatch' && request.method === 'POST') {
+      if (!configured) return jsonResponse({ ok: true, skipped: true, reason: 'auto_dispatch_disabled' }, 200, request, env);
+      const b = await request.json().catch(() => ({}));
+      const invoice = sanitizeInvoice(b.orderId);
+      const recipientName = String(b.recipientName || '').trim().slice(0, 100);
+      const recipientPhone = normalizeBdPhone(b.recipientPhone);
+      const recipientAddress = String(b.recipientAddress || '').trim().slice(0, 250);
+      const finalTotal = Math.max(0, Math.round(Number(b.finalTotal ?? 0)));
+      const codAmount = String(b.paymentMethod || 'Cash on Delivery') === 'Cash on Delivery' ? finalTotal : 0;
+      if (!invoice || !recipientName || !recipientPhone || !recipientAddress) return jsonResponse({ error: 'Invalid order payload' }, 400, request, env);
+      const dedupeKey = new Request('https://steadfast-dedupe.internal/order/' + invoice);
+      const cached = await caches.default.match(dedupeKey);
+      if (cached) {
+        const cData = await cached.json().catch(() => null);
+        if (cData) return jsonResponse({ ok: true, dispatched: true, alreadyDispatched: true, consignment: cData }, 200, request, env);
+      }
+      try {
+        const pid = String(env.FIREBASE_PROJECT_ID || FIREBASE_PROJECT_ID).trim();
+        const dbid = String(env.FIRESTORE_DB_ID || FIRESTORE_DB_ID).trim();
+        const tr = await fetch('https://firestore.googleapis.com/v1/projects/' + encodeURIComponent(pid) + '/databases/' + encodeURIComponent(dbid) + '/documents/order_tracking/' + encodeURIComponent(invoice));
+        if (tr.status === 404 || tr.status === 403) return jsonResponse({ error: 'Order not verified' }, 403, request, env);
+        if (tr.ok) {
+          const j = await tr.json().catch(() => null);
+          const ft = j?.fields?.finalTotal;
+          if (ft) {
+            const dbTotal = Math.round(Number(ft.integerValue ?? ft.doubleValue ?? 0));
+            if (dbTotal !== finalTotal) return jsonResponse({ error: 'Order total mismatch' }, 400, request, env);
+          }
+        }
+      } catch {}
+      try {
+        const c = await callSteadfastCreate(creds, {
+          invoice, recipientName, recipientPhone, recipientAddress, codAmount,
+          itemQuantity: Math.max(1, Math.floor(Number(b.itemQuantity || 1))),
+          itemWeight: Number(env.STEADFAST_WEIGHT || 0.5),
+          note: String(b.note || '').trim().slice(0, 400)
+        });
+        const rec = { ...c, mode: 'auto' };
+        await caches.default.put(dedupeKey, new Response(JSON.stringify(rec), { headers: { 'Cache-Control': 'public, max-age=86400' } }));
+        return jsonResponse({ ok: true, dispatched: true, consignment: rec }, 200, request, env);
+      } catch (err) { return jsonResponse({ error: err.message || 'Auto-dispatch failed' }, 502, request, env); }
+    }
+    return jsonResponse({ error: 'Not found' }, 404, request, env);
+  }
+};`;
+    }
+
     const LEGACY_PLACEHOLDER_SOCIAL_IDS = new Set([
       'ig-mens-tailoring',
       'tt-womens-crimson',
@@ -4789,6 +5068,8 @@
       dhakaDeliveryEstimate: '1-2 Days',
       outsideDhakaDeliveryEstimate: '2-4 Days',
       defaultCourier: 'Steadfast / Pathao',
+      steadfastRelayUrl: '',
+      steadfastAutoSend: true,
       districtCharges: {},
       paymentMethods: {
         cod: { enabled: true, note: 'Pay cash when you receive your parcel.' },
@@ -5043,6 +5324,8 @@
       adminCoupons: [],
       adminReviews: [],
       adminBanners: [],
+      steadfastConfig: null,
+      steadfastDispatches: {},
       adminInventoryLogs: [],
       adminNotifications: [],
       lastStockEmailReport: null,
@@ -9181,6 +9464,13 @@
             <div class="panel-box" style="text-align:center;padding:28px 20px;">
               <h1 class="section-title" style="color:var(--success);margin-bottom:8px;">${state.lang === 'bn' ? 'অর্ডার সফলভাবে সম্পন্ন হয়েছে!' : 'Order Placed Successfully!'}</h1>
               <p style="margin:0 0 12px;">Order ID: <strong class="mono">${esc(ord.orderId)}</strong></p>
+              ${ord.steadfast?.trackingCode ? `
+                <div style="margin:0 auto 14px;max-width:420px;padding:10px 14px;background:#f0fdf4;border:1px solid #86efac;border-radius:8px;font-size:13px;color:#166534;">
+                  <strong>Steadfast Courier Dispatch Confirmed</strong><br>
+                  Tracking Code: <span class="mono">${esc(ord.steadfast.trackingCode)}</span>
+                  ${ord.steadfast.consignmentId ? ` &bull; Consignment: <span class="mono">${esc(ord.steadfast.consignmentId)}</span>` : ''}
+                </div>
+              ` : ''}
               <p style="font-size:14px;color:var(--text-secondary);margin-bottom:18px;">${state.lang === 'bn' ? 'আপনার অর্ডারটি ডাটাবেজে সংরক্ষিত হয়েছে।' : 'Your complete order details have been saved securely.'}</p>
               ${ord.waUrl ? `
                 <div style="margin-bottom:18px;">
@@ -9579,6 +9869,44 @@
             window.location.assign(waUrl);
           }
 
+          // Auto-send order to Steadfast Courier via Cloudflare Worker Relay or Server if enabled (non-blocking)
+          let steadfastConsignment = null;
+          const autoSendEnabled = state.settings?.steadfastAutoSend !== false && localStorage.getItem('msf_steadfast_auto_send') !== 'false';
+          const sfDispatchEndpoint = getSteadfastApiUrl('/api/steadfast/auto-dispatch');
+          const canReachSf = Boolean(getSteadfastRelayBase()) || !window.location.hostname.endsWith('github.io');
+          if (autoSendEnabled && canReachSf) {
+            try {
+              const itemSummary = verifiedItems
+                .map((it) => `${it.productName}${it.size ? ` (${it.size})` : ''}${it.color ? ` [${it.color}]` : ''} x${it.quantity}`)
+                .join(', ');
+              const fullNote = [itemSummary, instructions].filter(Boolean).join(' | ').slice(0, 400);
+              const sfResp = await fetch(sfDispatchEndpoint, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  orderId,
+                  recipientName: customerName,
+                  recipientPhone: phone,
+                  recipientAddress: `${address}${city ? ', ' + city : ''}, ${district}`,
+                  paymentMethod,
+                  finalTotal: totalsNow.finalTotal,
+                  itemQuantity: verifiedItems.reduce((s, it) => s + Number(it.quantity || 1), 0),
+                  note: fullNote
+                }),
+                signal: AbortSignal.timeout(9000)
+              });
+              const sfCt = sfResp.headers.get('content-type') || '';
+              if (sfResp.ok && sfCt.includes('application/json')) {
+                const sfData = await sfResp.json();
+                if (sfData?.dispatched && sfData?.consignment) {
+                  steadfastConsignment = sfData.consignment;
+                }
+              }
+            } catch {
+              // Do not fail customer checkout if courier endpoint is unreachable
+            }
+          }
+
           trackMetaPixel('Purchase', {
             value: Number(totalsNow.finalTotal || 0),
             currency: 'BDT',
@@ -9590,9 +9918,14 @@
           state.cart = [];
           state.appliedCoupon = null;
           await persistCart();
-          lastCompletedOrder = { orderId, waUrl, order: savedOrder };
+          lastCompletedOrder = { orderId, waUrl, order: savedOrder, steadfast: steadfastConsignment };
           renderCheckout();
-          showToast(`Order ${orderId} saved!`, 'success');
+          showToast(
+            steadfastConsignment?.trackingCode
+              ? `Order ${orderId} saved & sent to Steadfast (${steadfastConsignment.trackingCode})!`
+              : `Order ${orderId} saved!`,
+            'success'
+          );
         } catch (err) {
           showToast(err.message || 'Order failed', 'error');
         } finally {
@@ -10841,12 +11174,55 @@
     // =========================================================================
     // 16. FULL ADMIN DASHBOARD (18 SECTIONS, REAL-TIME ORDERS, UNLIMITED UPLOADS)
     // =========================================================================
+    async function getAdminAuthHeaders() {
+      const headers = { 'Content-Type': 'application/json' };
+      if (state.adminSessionToken) {
+        headers['x-admin-session'] = state.adminSessionToken;
+      }
+      if (auth.currentUser && typeof auth.currentUser.getIdToken === 'function') {
+        const tok = await auth.currentUser.getIdToken().catch(() => '');
+        if (tok) headers.Authorization = `Bearer ${tok}`;
+      }
+      return headers;
+    }
+
+    async function loadSteadfastAdminState() {
+      try {
+        const relayUrl = getSteadfastRelayBase();
+        if (!relayUrl && window.location.hostname.endsWith('github.io')) return null;
+        if (relayUrl && !auth.currentUser) return null;
+        const headers = await getAdminAuthHeaders();
+        const resp = await fetch(getSteadfastApiUrl('/api/admin/steadfast/config'), {
+          headers,
+          signal: AbortSignal.timeout(6000)
+        });
+        const ct = resp.headers.get('content-type') || '';
+        if (!resp.ok || !ct.includes('application/json')) return null;
+        const data = await resp.json();
+        if (data && data.ok) {
+          state.steadfastConfig = data;
+          if (data.dispatches && typeof data.dispatches === 'object') {
+            state.steadfastDispatches = data.dispatches;
+          }
+          return data;
+        }
+      } catch {
+        // Static hosting without relay URL yet
+      }
+      return null;
+    }
+
     function openAdminDashboard() {
       closeCompareModal();
       document.getElementById('storefront-app').classList.add('hidden');
       document.getElementById('admin-app').classList.remove('hidden');
       renderCompareDock();
       updateAdminFirebaseSyncBanner();
+      loadSteadfastAdminState().then(() => {
+        if (state.adminTab === 'shipping' || state.adminTab === 'orders') {
+          renderAdminTab(state.adminTab);
+        }
+      }).catch(() => {});
       if (!state.quotaExceeded) {
         startAdminRealtimeListeners();
         loadAdminCollections({ force: !state.adminLoadedOnce });
@@ -12354,7 +12730,14 @@
                 </td>
                 <td class="tabular-nums"><strong>${formatPrice(o.finalTotal)}</strong></td>
                 <td>${esc(o.paymentMethod)}<br><span class="ao-status-pill ao-c-${esc(payKey)}" style="margin-top:3px;font-size:10.5px;padding:1px 6px;">${esc(o.paymentStatus)}</span></td>
-                <td><span class="ao-status-pill ao-c-${esc(stKey)}">${esc(o.orderStatus)}</span></td>
+                <td>
+                  <span class="ao-status-pill ao-c-${esc(stKey)}">${esc(o.orderStatus)}</span>
+                  ${(() => {
+                    const sfRec = state.steadfastDispatches?.[o.orderId];
+                    const trk = o.trackingNumber || sfRec?.trackingCode || '';
+                    return trk ? `<div class="mono" style="font-size:10.5px;color:#15803d;margin-top:3px;">Steadfast: ${esc(trk)}</div>` : '';
+                  })()}
+                </td>
                 <td><button type="button" class="btn btn-primary btn-sm" data-view-order="${esc(o.orderId)}">Open Order</button></td>
               </tr>
             `;
@@ -13073,8 +13456,13 @@
           }
         });
       } else if (tab === 'shipping') {
+        const sf = state.steadfastConfig || {};
+        const sfConfigured = Boolean(sf.configured);
+        const relayBase = getSteadfastRelayBase();
+        const autoSendOn = s.steadfastAutoSend !== false && localStorage.getItem('msf_steadfast_auto_send') !== 'false';
+        const isGithubHost = window.location.hostname.endsWith('github.io');
         host.innerHTML = `
-          <form id="adm-settings-ship-form" class="panel-box" style="max-width:640px;display:flex;flex-direction:column;gap:12px;">
+          <form id="adm-settings-ship-form" class="panel-box" style="max-width:680px;display:flex;flex-direction:column;gap:12px;margin-bottom:18px;">
             <h3 style="margin:0;">Bangladesh Shipping Settings</h3>
             <div class="form-grid-2">
               <div><label style="font-size:12px;font-weight:600;">Inside Dhaka Charge (৳)</label><input type="number" id="ss-dhaka" class="form-control" value="${Number(s.dhakaDeliveryCharge ?? 70)}" /></div>
@@ -13088,9 +13476,82 @@
               <label style="font-size:12px;font-weight:600;">District Custom Fees JSON (e.g. {"Gazipur": 90})</label>
               <textarea id="ss-dist-json" class="form-control mono" style="font-size:12px;">${esc(JSON.stringify(s.districtCharges || {}))}</textarea>
             </div>
-            <button type="submit" class="btn btn-primary">Save Shipping Settings</button>
+            <button type="submit" class="btn btn-primary" style="align-self:flex-start;">Save Shipping Settings</button>
+          </form>
+
+          <form id="adm-sf-relay-form" class="panel-box" style="max-width:680px;display:flex;flex-direction:column;gap:12px;margin-bottom:18px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+              <h3 style="margin:0;">GitHub Pages &harr; Steadfast (Free Cloudflare Worker Relay)</h3>
+              <span style="font-size:12px;font-weight:700;padding:3px 9px;border-radius:6px;background:${relayBase ? '#ecfdf5' : '#fffbeb'};color:${relayBase ? '#166534' : '#92400e'};border:1px solid ${relayBase ? '#86efac' : '#fcd34d'};">
+                ${relayBase ? 'Worker Relay Connected' : (isGithubHost ? 'Worker URL Required for GitHub Pages' : 'Optional for GitHub Pages')}
+              </span>
+            </div>
+            <p style="margin:0;font-size:12.5px;color:var(--text-secondary);line-height:1.6;">
+              ${state.lang === 'bn'
+                ? 'আপনার সাইট যেহেতু <strong>GitHub Pages (sohel9011.github.io)</strong>-এ চলে, তাই Api-Key ও Secret-Key লুকিয়ে রাখতে সম্পূর্ণ ফ্রি একটি <strong>Cloudflare Worker</strong> (দিনে ১ লক্ষ রিকোয়েস্ট ফ্রি) বসান:<br/>১) <a href="https://dash.cloudflare.com" target="_blank" rel="noopener noreferrer" style="text-decoration:underline;font-weight:600;">dash.cloudflare.com</a>-এ গিয়ে ফ্রি অ্যাকাউন্ট করে <strong>Workers &amp; Pages &rarr; Create Worker</strong> খুলুন।<br/>২) নিচের <strong>Copy Worker Code</strong> বাটনে ক্লিক করে কোড পেস্ট করে <strong>Deploy</strong> দিন।<br/>৩) Worker-এর <strong>Settings &rarr; Variables and Secrets</strong>-এ গিয়ে <code>STEADFAST_API_KEY</code> এবং <code>STEADFAST_SECRET_KEY</code> (Type: <strong>Secret</strong>) সেভ করুন।<br/>৪) Worker-এর <code>https://...workers.dev</code> লিংকটি নিচে বসিয়ে <strong>Save Worker URL</strong> করুন (এবং ০-রিড <code>catalog.json</code> ব্যবহার করলে আবার ডাউনলোড করে GitHub-এ আপলোড করুন)।'
+                : 'To run Steadfast auto-dispatch safely on static <strong>GitHub Pages</strong>, create a free <strong>Cloudflare Worker</strong> (100k req/day free):<br/>1) On <a href="https://dash.cloudflare.com" target="_blank" rel="noopener noreferrer" style="text-decoration:underline;font-weight:600;">dash.cloudflare.com</a> open <strong>Workers &amp; Pages &rarr; Create Worker</strong>.<br/>2) Click <strong>Copy Worker Code</strong> below, paste &amp; click <strong>Deploy</strong>.<br/>3) Under Worker <strong>Settings &rarr; Variables and Secrets</strong>, add <code>STEADFAST_API_KEY</code> and <code>STEADFAST_SECRET_KEY</code> (Secret).<br/>4) Paste your <code>https://...workers.dev</code> URL below and click <strong>Save Worker URL</strong>.'}
+            </p>
+            <div>
+              <label style="font-size:12px;font-weight:600;">Cloudflare Worker Relay URL</label>
+              <input type="url" id="sf-relay-url" class="form-control mono" placeholder="https://msfashion-steadfast.yourname.workers.dev" value="${esc(relayBase)}" />
+            </div>
+            <label style="font-size:13px;"><input type="checkbox" id="sf-relay-auto" ${autoSendOn ? 'checked' : ''} /> Auto-Send Website Orders to Steadfast on Checkout</label>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+              <button type="submit" id="sf-relay-save-btn" class="btn btn-primary btn-sm">Save Worker URL</button>
+              <button type="button" id="sf-copy-worker-btn" class="btn btn-outline btn-sm">Copy Worker Code</button>
+              <button type="button" id="sf-dl-worker-btn" class="btn btn-outline btn-sm">Download steadfast-worker.js</button>
+              <button type="button" id="sf-relay-test-btn" class="btn btn-outline btn-sm">Test Worker Connection &amp; Balance</button>
+            </div>
+            <div id="sf-relay-result" class="hidden" style="font-size:12.5px;padding:10px;border-radius:6px;border:1px solid var(--border-hairline);"></div>
+          </form>
+
+          <form id="adm-steadfast-form" class="panel-box" style="max-width:680px;display:flex;flex-direction:column;gap:12px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+              <h3 style="margin:0;">Steadfast Courier API Integration ${relayBase ? '(Via Worker Secrets)' : '(Direct Node Server)'}</h3>
+              <span id="sf-status-badge" style="font-size:12px;font-weight:700;padding:3px 9px;border-radius:6px;background:${sfConfigured ? '#ecfdf5' : '#fef2f2'};color:${sfConfigured ? '#166534' : '#991b1b'};border:1px solid ${sfConfigured ? '#86efac' : '#fca5a5'};">
+                ${sfConfigured ? `Connected (${esc(sf.maskedApiKey || 'Configured')})` : 'Not Configured'}
+              </span>
+            </div>
+            <p style="margin:0;font-size:12.5px;color:var(--text-secondary);line-height:1.55;">
+              ${relayBase
+                ? (state.lang === 'bn'
+                  ? 'বর্তমানে <strong>Cloudflare Worker Relay</strong> চালু আছে। আপনার <code>Api-Key</code> ও <code>Secret-Key</code> সরাসরি Cloudflare Worker-এর <strong>Variables &amp; Secrets</strong>-এ সেভ রাখুন, অথবা নিচে সাময়িকভাবে টেস্ট করে দেখতে পারেন।'
+                  : '<strong>Cloudflare Worker Relay</strong> is active. Store your permanent <code>Api-Key</code> &amp; <code>Secret-Key</code> in Cloudflare Worker <strong>Variables &amp; Secrets</strong>, or test credentials below.')
+                : (state.lang === 'bn'
+                  ? 'Node সার্ভার হোস্টিংয়ে আপনার Steadfast (<code>portal.packzy.com</code>) থেকে <strong>Api-Key</strong> ও <strong>Secret-Key</strong> এনে নিচে সেভ করুন। (GitHub Pages-এ চালাতে উপরের Cloudflare Worker অংশটি ব্যবহার করুন।)'
+                  : 'For Node server hosting, enter your Steadfast <strong>Api-Key</strong> and <strong>Secret-Key</strong> below. (For GitHub Pages, use the Cloudflare Worker Relay section above.)')}
+            </p>
+            <div style="display:flex;gap:16px;flex-wrap:wrap;font-size:13px;">
+              <label><input type="checkbox" id="sf-enabled" ${sf.enabled !== false ? 'checked' : ''} /> Enable Steadfast Integration</label>
+              <label><input type="checkbox" id="sf-auto" ${sf.autoSendOnOrder !== false ? 'checked' : ''} /> Auto-Send Website Orders on Checkout</label>
+            </div>
+            <div class="form-grid-2">
+              <div>
+                <label style="font-size:12px;font-weight:600;">Steadfast Api-Key ${sfConfigured ? `<span class="mono" style="color:var(--text-muted);font-weight:400;">(${esc(sf.maskedApiKey)})</span>` : ''}</label>
+                <input type="text" id="sf-api-key" class="form-control mono" autocomplete="off" placeholder="${sfConfigured ? 'Leave blank to keep saved Api-Key' : 'Paste Steadfast Api-Key'}" />
+              </div>
+              <div>
+                <label style="font-size:12px;font-weight:600;">Steadfast Secret-Key</label>
+                <input type="password" id="sf-secret-key" class="form-control mono" autocomplete="new-password" placeholder="${sfConfigured ? 'Leave blank to keep saved Secret-Key' : 'Paste Steadfast Secret-Key'}" />
+              </div>
+            </div>
+            <div style="max-width:220px;">
+              <label style="font-size:12px;font-weight:600;">Default Parcel Weight (kg)</label>
+              <input type="number" step="0.1" min="0.1" max="50" id="sf-weight" class="form-control" value="${Number(sf.defaultWeight ?? 0.5)}" />
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+              ${!relayBase ? `<button type="submit" id="sf-save-btn" class="btn btn-primary btn-sm">Save Steadfast API Keys</button>` : ''}
+              <button type="button" id="sf-test-btn" class="btn btn-outline btn-sm">Test Connection &amp; Check Balance</button>
+              ${!relayBase && sfConfigured && sf.source !== 'env' ? `<button type="button" id="sf-clear-btn" class="btn btn-outline btn-sm" style="color:var(--danger);">Clear Saved Keys</button>` : ''}
+            </div>
+            <div id="sf-test-result" class="hidden" style="font-size:12.5px;padding:10px;border-radius:6px;border:1px solid var(--border-hairline);"></div>
           </form>
         `;
+        if (!state.steadfastConfig) {
+          loadSteadfastAdminState().then((loaded) => {
+            if (loaded && state.adminTab === 'shipping') renderAdminTab('shipping');
+          }).catch(() => {});
+        }
         document.getElementById('adm-settings-ship-form').addEventListener('submit', async (e) => {
           e.preventDefault();
           let districtCharges = {};
@@ -13104,6 +13565,134 @@
             outsideDhakaDeliveryEstimate: document.getElementById('ss-est-o').value.trim(),
             districtCharges
           });
+        });
+        document.getElementById('sf-copy-worker-btn')?.addEventListener('click', async () => {
+          try {
+            await navigator.clipboard.writeText(getSteadfastWorkerSource());
+            showToast(state.lang === 'bn' ? 'Cloudflare Worker কোড কপি হয়েছে!' : 'Cloudflare Worker code copied!', 'success');
+          } catch {
+            showToast('Copy failed — use Download steadfast-worker.js instead', 'info');
+          }
+        });
+        document.getElementById('sf-dl-worker-btn')?.addEventListener('click', () => {
+          const blob = new Blob([getSteadfastWorkerSource()], { type: 'application/javascript;charset=utf-8' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = 'steadfast-worker.js';
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          showToast('Downloaded steadfast-worker.js', 'success');
+        });
+        document.getElementById('adm-sf-relay-form')?.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const rawUrl = document.getElementById('sf-relay-url').value.trim();
+          const normalized = normalizeSteadfastRelayUrl(rawUrl);
+          if (rawUrl && !normalized) {
+            showToast('Valid https:// Cloudflare Worker URL দিন', 'error');
+            return;
+          }
+          const autoSend = document.getElementById('sf-relay-auto').checked;
+          if (normalized) localStorage.setItem('msf_steadfast_relay_url', normalized);
+          else localStorage.removeItem('msf_steadfast_relay_url');
+          localStorage.setItem('msf_steadfast_auto_send', String(autoSend));
+          state.settings = { ...state.settings, steadfastRelayUrl: normalized, steadfastAutoSend: autoSend };
+          await savePublicSettings({ steadfastRelayUrl: normalized, steadfastAutoSend: autoSend });
+          await loadSteadfastAdminState();
+          renderAdminTab('shipping');
+        });
+        const runSteadfastConnectionTest = async (resElId, customKeys = {}) => {
+          const resEl = document.getElementById(resElId);
+          if (!resEl) return;
+          resEl.classList.remove('hidden');
+          resEl.style.background = '#f9fafb';
+          resEl.style.color = '#111111';
+          resEl.textContent = 'Connecting to Steadfast Courier API...';
+          try {
+            if (getSteadfastRelayBase()) {
+              await ensureFirebaseAdminSession();
+            }
+            const headers = await getAdminAuthHeaders();
+            const resp = await fetch(getSteadfastApiUrl('/api/admin/steadfast/test'), {
+              method: 'POST',
+              headers,
+              body: JSON.stringify(customKeys)
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok) throw new Error(data.error || 'Connection test failed');
+            resEl.style.background = '#ecfdf5';
+            resEl.style.borderColor = '#86efac';
+            resEl.style.color = '#166534';
+            resEl.textContent = `${data.message || 'Connected!'} Current Balance: ৳${Number(data.currentBalance || 0)}`;
+          } catch (err) {
+            resEl.style.background = '#fef2f2';
+            resEl.style.borderColor = '#fca5a5';
+            resEl.style.color = '#991b1b';
+            resEl.textContent = err instanceof Error ? err.message : 'Connection failed';
+          }
+        };
+        document.getElementById('sf-relay-test-btn')?.addEventListener('click', () => {
+          if (!getSteadfastRelayBase()) {
+            showToast('আগে Worker URL বসিয়ে Save Worker URL করুন', 'error');
+            return;
+          }
+          runSteadfastConnectionTest('sf-relay-result', {});
+        });
+        document.getElementById('adm-steadfast-form')?.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const btn = document.getElementById('sf-save-btn');
+          const resEl = document.getElementById('sf-test-result');
+          if (btn) btn.disabled = true;
+          try {
+            if (getSteadfastRelayBase()) await ensureFirebaseAdminSession();
+            const headers = await getAdminAuthHeaders();
+            const resp = await fetch(getSteadfastApiUrl('/api/admin/steadfast/config'), {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({
+                apiKey: document.getElementById('sf-api-key').value.trim(),
+                secretKey: document.getElementById('sf-secret-key').value.trim(),
+                enabled: document.getElementById('sf-enabled').checked,
+                autoSendOnOrder: document.getElementById('sf-auto').checked,
+                defaultWeight: Number(document.getElementById('sf-weight').value || 0.5)
+              })
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok) throw new Error(data.error || 'Failed to save Steadfast settings');
+            await loadSteadfastAdminState();
+            showToast(state.lang === 'bn' ? 'Steadfast API সেটিংস সংরক্ষিত হয়েছে!' : 'Steadfast API settings saved!', 'success');
+            renderAdminTab('shipping');
+          } catch (err) {
+            if (resEl) {
+              resEl.classList.remove('hidden');
+              resEl.style.background = '#fef2f2';
+              resEl.style.color = '#991b1b';
+              resEl.textContent = err instanceof Error ? err.message : 'Save failed';
+            }
+            showToast(err instanceof Error ? err.message : 'Save failed', 'error');
+          } finally {
+            if (btn) btn.disabled = false;
+          }
+        });
+        document.getElementById('sf-test-btn')?.addEventListener('click', () => {
+          runSteadfastConnectionTest('sf-test-result', {
+            apiKey: document.getElementById('sf-api-key').value.trim(),
+            secretKey: document.getElementById('sf-secret-key').value.trim()
+          });
+        });
+        document.getElementById('sf-clear-btn')?.addEventListener('click', async () => {
+          try {
+            const headers = await getAdminAuthHeaders();
+            const resp = await fetch(getSteadfastApiUrl('/api/admin/steadfast/config'), { method: 'DELETE', headers });
+            if (!resp.ok) throw new Error('Failed to clear keys');
+            await loadSteadfastAdminState();
+            showToast('Saved Steadfast keys cleared', 'info');
+            renderAdminTab('shipping');
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : 'Clear failed', 'error');
+          }
         });
       } else if (tab === 'payments') {
         const pm = s.paymentMethods || DEFAULT_SETTINGS.paymentMethods;
@@ -13377,7 +13966,8 @@
       'defaultLanguage', 'guestCheckoutEnabled', 'minOrderValue', 'dhakaDeliveryCharge',
       'outsideDhakaDeliveryCharge', 'freeDeliveryThreshold', 'dhakaDeliveryEstimate',
       'outsideDhakaDeliveryEstimate', 'defaultCourier', 'districtCharges',
-      'paymentMethods', 'homepageSections', 'socialPosts', 'stockAlertConfig'
+      'paymentMethods', 'homepageSections', 'socialPosts', 'stockAlertConfig',
+      'steadfastRelayUrl', 'steadfastAutoSend'
     ];
 
     async function savePublicSettings(partial) {
@@ -13394,6 +13984,12 @@
           cleanPayload.faviconUrl = await ensureInlineUrlFits(cleanPayload.faviconUrl, cleanPayload.logoUrl, 220000);
         }
         cleanPayload.whatsappNumber = String(cleanPayload.whatsappNumber || OFFICIAL_WHATSAPP).trim().slice(0, 30);
+        if (cleanPayload.steadfastRelayUrl !== undefined) {
+          cleanPayload.steadfastRelayUrl = normalizeSteadfastRelayUrl(cleanPayload.steadfastRelayUrl);
+        }
+        if (cleanPayload.steadfastAutoSend !== undefined) {
+          cleanPayload.steadfastAutoSend = Boolean(cleanPayload.steadfastAutoSend);
+        }
         if (cleanPayload.stockAlertConfig && typeof cleanPayload.stockAlertConfig === 'object') {
           cleanPayload.stockAlertConfig = {
             defaultThreshold: Math.max(0, Number(cleanPayload.stockAlertConfig.defaultThreshold ?? 5)),
@@ -14514,11 +15110,29 @@
               <div class="form-grid-2">
                 <div>
                   <label style="font-size:12px;font-weight:600;">Courier</label>
-                  <input type="text" id="ao-courier" class="form-control" value="${esc(o.courier || '')}" />
+                  <input type="text" id="ao-courier" class="form-control" value="${esc(o.courier || (state.steadfastDispatches?.[o.orderId] ? 'Steadfast Courier' : ''))}" />
                 </div>
                 <div>
                   <label style="font-size:12px;font-weight:600;">Tracking Number</label>
-                  <input type="text" id="ao-tracking" class="form-control" value="${esc(o.trackingNumber || '')}" />
+                  <input type="text" id="ao-tracking" class="form-control" value="${esc(o.trackingNumber || state.steadfastDispatches?.[o.orderId]?.trackingCode || '')}" />
+                </div>
+              </div>
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 12px;background:#f8fafc;border:1px solid var(--border-hairline);border-radius:8px;font-size:12.5px;">
+                <div id="ao-sf-status-text">
+                  ${(() => {
+                    const sfRec = state.steadfastDispatches?.[o.orderId];
+                    if (sfRec?.trackingCode) {
+                      return `<strong>Steadfast:</strong> <span class="mono">${esc(sfRec.trackingCode)}</span> (CID: <span class="mono">${esc(sfRec.consignmentId || '-')}</span> &bull; Status: <strong>${esc(sfRec.status || 'in_review')}</strong>)`;
+                    }
+                    if (o.trackingNumber) {
+                      return `<strong>Tracking:</strong> <span class="mono">${esc(o.trackingNumber)}</span>`;
+                    }
+                    return 'Not dispatched to Steadfast yet.';
+                  })()}
+                </div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                  <button type="button" id="ao-send-steadfast-btn" class="btn btn-outline btn-sm">Send to Steadfast</button>
+                  <button type="button" id="ao-check-steadfast-btn" class="btn btn-outline btn-sm">Check Steadfast Status</button>
                 </div>
               </div>
               <div>
@@ -14629,6 +15243,88 @@
         document.querySelectorAll('#ao-pay-chips [data-ao-pay-opt]').forEach((el) => {
           el.classList.toggle('active', el === btn);
         });
+      });
+
+      document.getElementById('ao-send-steadfast-btn')?.addEventListener('click', async () => {
+        const btn = document.getElementById('ao-send-steadfast-btn');
+        const infoEl = document.getElementById('ao-sf-status-text');
+        btn.disabled = true;
+        try {
+          if (getSteadfastRelayBase()) {
+            await ensureFirebaseAdminSession();
+          } else if (window.location.hostname.endsWith('github.io')) {
+            throw new Error('আগে Admin 13. Shipping Settings-এ Cloudflare Worker URL সেভ করুন।');
+          }
+          const headers = await getAdminAuthHeaders();
+          const codAmount = o.paymentStatus === 'Paid' ? 0 : (o.paymentMethod === 'Cash on Delivery' ? Number(o.finalTotal || 0) : 0);
+          const itemNote = (o.items || []).map((it) => `${it.productName}${it.size ? ` (${it.size})` : ''} x${it.quantity}`).join(', ');
+          const resp = await fetch(getSteadfastApiUrl('/api/admin/steadfast/create-order'), {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              orderId: o.orderId,
+              recipientName: o.customerName,
+              recipientPhone: o.phone,
+              recipientAddress: `${o.address || ''}${o.city ? ', ' + o.city : ''}, ${o.district || ''}`,
+              codAmount,
+              itemQuantity: (o.items || []).reduce((s, it) => s + Number(it.quantity || 1), 0),
+              note: [itemNote, o.instructions].filter(Boolean).join(' | ').slice(0, 400)
+            })
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok || !data?.consignment) throw new Error(data.error || 'Steadfast dispatch failed');
+          const c = data.consignment;
+          state.steadfastDispatches[o.orderId] = c;
+          document.getElementById('ao-courier').value = 'Steadfast Courier';
+          document.getElementById('ao-tracking').value = c.trackingCode || c.consignmentId || '';
+          if (document.getElementById('ao-status').value === 'Pending') {
+            document.getElementById('ao-status').value = 'Ready to Ship';
+            document.querySelectorAll('#ao-status-chips [data-ao-status-opt]').forEach((el) => {
+              el.classList.toggle('active', el.getAttribute('data-ao-status-opt') === 'Ready to Ship');
+            });
+          }
+          if (infoEl) {
+            infoEl.innerHTML = `<strong>Steadfast:</strong> <span class="mono">${esc(c.trackingCode || '')}</span> (CID: <span class="mono">${esc(c.consignmentId || '-')}</span> &bull; Status: <strong>${esc(c.status || 'in_review')}</strong>)`;
+          }
+          showToast(
+            data.alreadyDispatched
+              ? `Already in Steadfast (${c.trackingCode}). Click "Save Order Update" to sync tracking.`
+              : `Sent to Steadfast! Tracking: ${c.trackingCode}. Click "Save Order Update" to save in Firestore.`,
+            'success'
+          );
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : 'Steadfast dispatch failed', 'error');
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      document.getElementById('ao-check-steadfast-btn')?.addEventListener('click', async () => {
+        const btn = document.getElementById('ao-check-steadfast-btn');
+        const infoEl = document.getElementById('ao-sf-status-text');
+        btn.disabled = true;
+        try {
+          if (getSteadfastRelayBase()) {
+            await ensureFirebaseAdminSession();
+          } else if (window.location.hostname.endsWith('github.io')) {
+            throw new Error('আগে Admin 13. Shipping Settings-এ Cloudflare Worker URL সেভ করুন।');
+          }
+          const headers = await getAdminAuthHeaders();
+          const resp = await fetch(getSteadfastApiUrl(`/api/admin/steadfast/status/${encodeURIComponent(o.orderId)}`), { headers });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok) throw new Error(data.error || 'Status check failed');
+          if (state.steadfastDispatches[o.orderId]) {
+            state.steadfastDispatches[o.orderId].status = data.deliveryStatus;
+          }
+          if (infoEl) {
+            infoEl.innerHTML = `<strong>Steadfast Live Status:</strong> <span class="mono">${esc(data.deliveryStatus)}</span>`;
+          }
+          showToast(`Steadfast Status: ${data.deliveryStatus}`, 'info');
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : 'Status check failed', 'error');
+        } finally {
+          btn.disabled = false;
+        }
       });
 
       document.getElementById('adm-order-update-form').addEventListener('submit', async (e) => {
