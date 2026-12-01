@@ -4186,8 +4186,27 @@
       text-align: center;
     }
   </style>
+  <!-- Meta Pixel Code -->
+  <script>
+  !function(f,b,e,v,n,t,s)
+  {if(f.fbq)return;n=f.fbq=function(){n.callMethod?
+  n.callMethod.apply(n,arguments):n.queue.push(arguments)};
+  if(!f._fbq)f._fbq=n;n.push=n;n.loaded=!0;n.version='2.0';
+  n.queue=[];t=b.createElement(e);t.async=!0;
+  t.src=v;s=b.getElementsByTagName(e)[0];
+  s.parentNode.insertBefore(t,s)}(window, document,'script',
+  'https://connect.facebook.net/en_US/fbevents.js');
+  fbq('init', '3747722678699148');
+  fbq('track', 'PageView');
+  </script>
+  <!-- End Meta Pixel Code -->
 </head>
 <body>
+  <!-- Meta Pixel Code (NoScript Fallback) -->
+  <noscript><img height="1" width="1" style="display:none"
+  src="https://www.facebook.com/tr?id=3747722678699148&ev=PageView&noscript=1"
+  /></noscript>
+  <!-- End Meta Pixel Code (NoScript Fallback) -->
   <!-- Toast Notifications -->
   <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
 
@@ -5017,6 +5036,20 @@
       const sym = state.settings.currencySymbol || '৳';
       const num = Number(amount || 0);
       return `${sym}${num.toLocaleString('en-BD')}`;
+    }
+
+    function trackMetaPixel(eventName, params = null) {
+      try {
+        if (typeof window.fbq === 'function') {
+          if (params && typeof params === 'object') {
+            window.fbq('track', eventName, params);
+          } else {
+            window.fbq('track', eventName);
+          }
+        }
+      } catch {
+        // Ignore blocked tracker errors safely
+      }
     }
 
     function showToast(msg, type = 'info') {
@@ -7555,6 +7588,16 @@
           imgIdx: 0
         };
       }
+      if (window.__msfLastPixelViewPid !== prod.id) {
+        window.__msfLastPixelViewPid = prod.id;
+        trackMetaPixel('ViewContent', {
+          content_ids: [prod.sku || prod.id],
+          content_name: prod.name || prod.nameBn || 'Product',
+          content_type: 'product',
+          value: Number(getProductPrice(prod) || 0),
+          currency: 'BDT'
+        });
+      }
 
       const imgs = Array.isArray(prod.images) && prod.images.length ? prod.images : [{ url: OFFICIAL_LOGO }];
       const activeImg = imgs[activePdpState.imgIdx] || imgs[0];
@@ -8125,6 +8168,13 @@
         });
       }
       persistCart();
+      trackMetaPixel('AddToCart', {
+        content_ids: [sku || product.id],
+        content_name: product.name || product.nameBn || 'Product',
+        content_type: 'product',
+        value: Number(unitPrice || 0) * Math.max(1, Number(qty || 1)),
+        currency: 'BDT'
+      });
       showToast(state.lang === 'bn' ? 'কার্টে যোগ করা হয়েছে' : 'Added to cart', 'success');
     }
 
@@ -8743,6 +8793,16 @@
 
       const totals = calculateCartTotals(checkoutDistrict);
       const pm = state.settings.paymentMethods || DEFAULT_SETTINGS.paymentMethods;
+      const checkoutSig = `${state.cart.map((c) => `${c.key}:${c.quantity}`).join('|')}_${totals.subtotal}`;
+      if (window.__msfLastPixelCheckoutSig !== checkoutSig) {
+        window.__msfLastPixelCheckoutSig = checkoutSig;
+        trackMetaPixel('InitiateCheckout', {
+          content_ids: state.cart.map((c) => c.sku || c.productId),
+          num_items: state.cart.reduce((s, c) => s + Number(c.quantity || 1), 0),
+          value: Number(totals.finalTotal || totals.subtotal || 0),
+          currency: 'BDT'
+        });
+      }
       const profile = state.userProfile || {};
 
       host.innerHTML = `
@@ -9101,6 +9161,14 @@
             window.location.assign(waUrl);
           }
 
+          trackMetaPixel('Purchase', {
+            value: Number(totalsNow.finalTotal || 0),
+            currency: 'BDT',
+            content_ids: verifiedItems.map((it) => it.sku || it.productId),
+            content_type: 'product',
+            num_items: verifiedItems.reduce((s, it) => s + Number(it.quantity || 1), 0),
+            order_id: orderId
+          });
           state.cart = [];
           state.appliedCoupon = null;
           await persistCart();
@@ -9826,6 +9894,11 @@
       closePdpGalleryModal();
       cleanupOrderTracker();
       const hash = window.location.hash || '#home';
+      if (window.__msfInitialRouteTracked) {
+        trackMetaPixel('PageView');
+      } else {
+        window.__msfInitialRouteTracked = true;
+      }
       document.querySelectorAll('.desktop-nav .nav-link').forEach((a) => {
         a.classList.toggle('active', a.getAttribute('href') === hash);
       });
