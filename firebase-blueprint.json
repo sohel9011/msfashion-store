@@ -327,6 +327,25 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["email", "createdAt"]
+    },
+    "NewsletterBroadcast": {
+      "title": "NewsletterBroadcast",
+      "description": "Admin-authored newsletter email broadcast draft or sent record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "subject": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "body": { "type": "string", "minLength": 1, "maxLength": 10000 },
+        "status": { "type": "string", "enum": ["draft", "sent", "queued"], "maxLength": 20 },
+        "recipientCount": { "type": "number" },
+        "recipientEmails": { "type": "array" },
+        "deliveryMode": { "type": "string", "maxLength": 40 },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "sentAtIso": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "subject", "body", "status", "recipientCount", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -393,6 +412,10 @@
     "/newsletter_subscribers/{subId}": {
       "schema": { "$ref": "#/entities/NewsletterSubscriber" },
       "description": "Newsletter email subscribers"
+    },
+    "/newsletter_broadcasts/{broadcastId}": {
+      "schema": { "$ref": "#/entities/NewsletterBroadcast" },
+      "description": "Admin newsletter broadcast drafts and history"
     }
   }
 }

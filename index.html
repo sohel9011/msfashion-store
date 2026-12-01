@@ -4459,10 +4459,11 @@
       <button type="button" class="admin-nav-btn" data-admin-tab="shipping">13. Shipping Settings</button>
       <button type="button" class="admin-nav-btn" data-admin-tab="payments">14. Payment Settings</button>
       <button type="button" class="admin-nav-btn" data-admin-tab="social">15. Social Media</button>
-      <button type="button" class="admin-nav-btn" data-admin-tab="reports">16. Reports &amp; CSV</button>
-      <button type="button" class="admin-nav-btn" data-admin-tab="password">17. Admin Password</button>
+      <button type="button" class="admin-nav-btn" data-admin-tab="newsletter">16. Newsletter <span id="admin-newsletter-badge" class="mono" style="font-size:11px;background:#3f3f46;color:#fff;padding:1px 6px;border-radius:999px;">0</span></button>
+      <button type="button" class="admin-nav-btn" data-admin-tab="reports">17. Reports &amp; CSV</button>
+      <button type="button" class="admin-nav-btn" data-admin-tab="password">18. Admin Password</button>
       <button type="button" class="admin-nav-btn" id="admin-exit-store-btn" style="margin-top:8px;border-top:1px solid rgba(255,255,255,0.14);padding-top:12px;">Back to Store</button>
-      <button type="button" class="admin-nav-btn" id="admin-logout-btn" style="color:#fca5a5;">18. Logout</button>
+      <button type="button" class="admin-nav-btn" id="admin-logout-btn" style="color:#fca5a5;">19. Logout</button>
     </aside>
 
     <div class="admin-main">
@@ -4684,7 +4685,7 @@
 
     const DEFAULT_SOCIAL_POSTS = [
       {
-        id: 'tt-latest-msafashion20',
+        id: 'tt-latest-msafashion20-1',
         platform: 'tiktok',
         handle: '@msafashion20',
         typeLabel: 'Latest Video',
@@ -4692,7 +4693,7 @@
         imageUrl: '',
         caption: 'Latest fashion video directly from @msafashion20 on TikTok.',
         captionBn: '@msafashion20 TikTok প্রোফাইলের সর্বশেষ ফ্যাশন ভিডিও।',
-        postUrl: 'https://www.tiktok.com/@msafashion20/video/7709976139862641941?is_from_webapp=1&sender_device=pc&web_id=7710174018250786305'
+        postUrl: 'https://www.tiktok.com/@msafashion20/video/7710697616790703381'
       },
       {
         id: 'ig-latest-reel',
@@ -4704,6 +4705,28 @@
         caption: 'Latest fashion reel directly from @msfas_ion20 on Instagram.',
         captionBn: '@msfas_ion20 Instagram-এর সর্বশেষ ফ্যাশন রিলস।',
         postUrl: 'https://www.instagram.com/reel/Df75TRGP24A/?utm_source=ig_web_copy_link&hvrq=MzRlODBiNWFlZA==&avpt=MzRlODBiNWFlZA=='
+      },
+      {
+        id: 'tt-latest-msafashion20-2',
+        platform: 'tiktok',
+        handle: '@msafashion20',
+        typeLabel: 'Latest Video',
+        typeLabelBn: 'সর্বশেষ ভিডিও',
+        imageUrl: '',
+        caption: 'Fresh collection drop from @msafashion20 on TikTok.',
+        captionBn: '@msafashion20 TikTok প্রোফাইলের নতুন কালেকশন।',
+        postUrl: 'https://www.tiktok.com/@msafashion20/video/7709976139862641941'
+      },
+      {
+        id: 'tt-latest-msafashion20-3',
+        platform: 'tiktok',
+        handle: '@msafashion20',
+        typeLabel: 'Latest Video',
+        typeLabelBn: 'সর্বশেষ ভিডিও',
+        imageUrl: '',
+        caption: 'Trending menswear & essentials from @msafashion20.',
+        captionBn: '@msafashion20-এর ট্রেন্ডিং কালেকশন ভিডিও।',
+        postUrl: 'https://www.tiktok.com/@msafashion20/video/7706952886550416661'
       }
     ];
 
@@ -4983,6 +5006,10 @@
       adminProducts: [],
       adminCategories: [],
       adminCustomers: [],
+      adminSubscribers: [],
+      adminBroadcasts: [],
+      activeBroadcastDraftId: null,
+      lastBroadcastReport: null,
       adminCoupons: [],
       adminReviews: [],
       adminBanners: [],
@@ -6311,6 +6338,135 @@
 
     let socialFetchPromise = null;
 
+    function extractTikTokHandle(rawUrl = '') {
+      const m = String(rawUrl || '').match(/tiktok\.com\/@([A-Za-z0-9._]+)/i);
+      return m ? m[1] : 'msafashion20';
+    }
+
+    function extractInstagramHandle(rawUrl = '') {
+      const clean = String(rawUrl || '').trim();
+      const m = clean.match(/instagram\.com\/([A-Za-z0-9._]+)/i);
+      if (!m) return 'msfas_ion20';
+      const seg = m[1].toLowerCase();
+      if (['reel', 'reels', 'p', 'tv', 'stories', 'explore'].includes(seg)) return 'msfas_ion20';
+      return m[1];
+    }
+
+    function compareTikTokIdsDesc(a, b) {
+      const idA = String(a?.contentId || '').trim();
+      const idB = String(b?.contentId || '').trim();
+      const isNumA = /^\d{12,24}$/.test(idA);
+      const isNumB = /^\d{12,24}$/.test(idB);
+      if (isNumA && isNumB) {
+        try {
+          const ba = BigInt(idA);
+          const bb = BigInt(idB);
+          return bb > ba ? 1 : bb < ba ? -1 : 0;
+        } catch {
+          return idB.localeCompare(idA);
+        }
+      }
+      if (isNumA !== isNumB) return isNumB ? 1 : -1;
+      return 0;
+    }
+
+    async function fetchLiveSocialProfilePosts({ limit = 4, forceRefresh = false } = {}) {
+      const ttHandle = extractTikTokHandle(state.settings.tiktokUrl || OFFICIAL_TIKTOK);
+      const igHandle = extractInstagramHandle(state.settings.instagramUrl || OFFICIAL_INSTAGRAM);
+      const qs = new URLSearchParams({
+        tiktokHandle: ttHandle,
+        igHandle,
+        limit: String(limit)
+      });
+      if (forceRefresh) qs.set('refresh', '1');
+
+      const endpoints = [`/api/social/latest?${qs.toString()}`];
+      const cfBase = getCloudFunctionsBase();
+      if (cfBase) endpoints.push(`${cfBase}/socialLatest?${qs.toString()}`);
+
+      for (const endpoint of endpoints) {
+        try {
+          const resp = await fetch(endpoint, {
+            headers: { Accept: 'application/json' },
+            signal: AbortSignal.timeout(10000)
+          });
+          const ct = resp.headers.get('content-type') || '';
+          if (!resp.ok || !ct.includes('application/json')) continue;
+          const data = await resp.json();
+          if (data && data.ok && (Array.isArray(data.tiktok) || Array.isArray(data.instagram))) {
+            return data;
+          }
+        } catch {
+          // Try next endpoint / static fallback
+        }
+      }
+      return { ok: false, tiktok: [], instagram: [], instagramConfigured: false };
+    }
+
+    function mergeLiveAndConfiguredSocialPosts(livePayload, configuredPosts) {
+      const seenKeys = new Set();
+      const ttPosts = [];
+      const igPosts = [];
+
+      const addUnique = (post) => {
+        if (!post) return;
+        const cleanCid = String(post.contentId || '').trim();
+        const cleanHref = String(post.href || post.postUrl || '').trim().split('?')[0].toLowerCase();
+        const key = `${post.platform}:${cleanCid || cleanHref || post.id}`;
+        if (!key || seenKeys.has(key)) return;
+        seenKeys.add(key);
+        if (post.platform === 'tiktok') ttPosts.push(post);
+        else igPosts.push(post);
+      };
+
+      const liveTikTok = Array.isArray(livePayload?.tiktok) ? livePayload.tiktok : [];
+      const liveIg = Array.isArray(livePayload?.instagram) ? livePayload.instagram : [];
+
+      for (const item of liveTikTok) {
+        const parsed = {
+          platform: 'tiktok',
+          handle: item.handle || '@msafashion20',
+          authorUrl: item.authorUrl || '',
+          title: item.title || '',
+          thumbnailUrl: item.thumbnailUrl || '',
+          contentId: item.contentId || '',
+          embedUrl: item.embedUrl || (item.contentId ? buildTikTokPlayerUrl(item.contentId, { autoplay: false, variant: 'player' }) : ''),
+          oembedFetched: true
+        };
+        addUnique(normalizeSeedToSocialPost(item, ttPosts.length, parsed));
+      }
+
+      for (const item of liveIg) {
+        const parsed = {
+          platform: 'instagram',
+          handle: item.handle || '@msfas_ion20',
+          authorUrl: item.authorUrl || '',
+          title: item.title || '',
+          thumbnailUrl: item.thumbnailUrl || '',
+          contentId: item.contentId || '',
+          embedUrl: item.embedUrl || parseSocialPostEmbed(item.postUrl, 'instagram').embedUrl,
+          oembedFetched: true
+        };
+        addUnique(normalizeSeedToSocialPost(item, igPosts.length, parsed));
+      }
+
+      for (const post of (configuredPosts || [])) {
+        addUnique(post);
+      }
+
+      // Always keep newest TikTok videos (by 64-bit Snowflake ID) at the front
+      ttPosts.sort(compareTikTokIdsDesc);
+
+      // Interleave top TikTok & Instagram posts cleanly so both platforms showcase latest uploads immediately
+      const combined = [];
+      const maxPairs = Math.max(ttPosts.length, igPosts.length);
+      for (let i = 0; i < maxPairs; i++) {
+        if (ttPosts[i]) combined.push(ttPosts[i]);
+        if (igPosts[i]) combined.push(igPosts[i]);
+      }
+      return combined.slice(0, 8);
+    }
+
     async function fetchLatestSocialPosts({ forceRefresh = false } = {}) {
       if (socialFetchPromise && !forceRefresh) return socialFetchPromise;
       state.socialPostsLoading = true;
@@ -6322,20 +6478,24 @@
             (item) => item && (String(item.postUrl || '').trim() || String(item.imageUrl || '').trim())
           );
 
-          const settled = await Promise.allSettled(
-            seeds.map(async (item, idx) => {
-              const fallbackPlatform = String(item.platform || '').toLowerCase() === 'tiktok' ? 'tiktok' : 'instagram';
-              const liveMeta = String(item.postUrl || '').trim()
-                ? await fetchSocialPostOembedMetadata(item.postUrl, fallbackPlatform, { forceRefresh })
-                : null;
-              return normalizeSeedToSocialPost(item, idx, liveMeta);
-            })
-          );
+          const [liveRes, settled] = await Promise.all([
+            fetchLiveSocialProfilePosts({ limit: 4, forceRefresh }).catch(() => ({ ok: false, tiktok: [], instagram: [] })),
+            Promise.allSettled(
+              seeds.map(async (item, idx) => {
+                const fallbackPlatform = String(item.platform || '').toLowerCase() === 'tiktok' ? 'tiktok' : 'instagram';
+                const liveMeta = String(item.postUrl || '').trim()
+                  ? await fetchSocialPostOembedMetadata(item.postUrl, fallbackPlatform, { forceRefresh })
+                  : null;
+                return normalizeSeedToSocialPost(item, idx, liveMeta);
+              })
+            )
+          ]);
 
-          const nextPosts = settled
+          const configuredPosts = settled
             .filter((r) => r.status === 'fulfilled' && r.value)
             .map((r) => r.value);
 
+          const nextPosts = mergeLiveAndConfiguredSocialPosts(liveRes, configuredPosts);
           state.dynamicSocialPosts = nextPosts;
           state.socialPostsSyncedAt = Date.now();
           return nextPosts;
@@ -10093,10 +10253,17 @@
     document.getElementById('storefront-main').addEventListener('submit', async (e) => {
       if (e.target.id !== 'newsletter-form') return;
       e.preventDefault();
-      const email = document.getElementById('newsletter-email').value.trim().toLowerCase().slice(0, 160);
-      if (!email || email.length < 5 || !email.includes('@')) {
+      const emailInput = document.getElementById('newsletter-email');
+      const submitBtn = e.target.querySelector('button[type="submit"]');
+      const email = String(emailInput?.value || '').trim().toLowerCase().slice(0, 160);
+      if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
         showToast(state.lang === 'bn' ? 'সঠিক ইমেইল দিন।' : 'Please enter a valid email address.', 'error');
         return;
+      }
+      const origBtnText = submitBtn ? submitBtn.textContent : '';
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = state.lang === 'bn' ? 'সাবস্ক্রাইব হচ্ছে...' : 'Subscribing...';
       }
       try {
         const subId = `${Date.now().toString(36)}_${email.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 96)}`.slice(0, 120);
@@ -10108,6 +10275,11 @@
         e.target.reset();
       } catch (err) {
         showToast(formatFirebaseAdminError(err, 'Subscription failed'), 'error');
+      } finally {
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = origBtnText;
+        }
       }
     });
 
@@ -10789,9 +10961,39 @@
       }
     }
 
+    function getUniqueNewsletterSubscribers() {
+      const map = new Map();
+      const sorted = [...(state.adminSubscribers || [])].sort((a, b) => {
+        const ta = a.createdAt?.toMillis ? a.createdAt.toMillis() : new Date(a.createdAt || 0).getTime();
+        const tb = b.createdAt?.toMillis ? b.createdAt.toMillis() : new Date(b.createdAt || 0).getTime();
+        return tb - ta;
+      });
+      for (const sub of sorted) {
+        const email = String(sub?.email || '').trim().toLowerCase();
+        if (!email) continue;
+        if (!map.has(email)) {
+          map.set(email, {
+            email,
+            createdAt: sub.createdAt,
+            docIds: [sub.id]
+          });
+        } else {
+          map.get(email).docIds.push(sub.id);
+        }
+      }
+      return [...map.values()];
+    }
+
+    function updateAdminNewsletterBadge() {
+      const badge = document.getElementById('admin-newsletter-badge');
+      if (badge) {
+        badge.textContent = String(getUniqueNewsletterSubscribers().length);
+      }
+    }
+
     async function loadAdminCollections() {
       try {
-        const [pSnap, cSnap, bSnap, cpSnap, rSnap, uSnap, logSnap, notifSnap] = await Promise.allSettled([
+        const [pSnap, cSnap, bSnap, cpSnap, rSnap, uSnap, logSnap, notifSnap, subSnap, bcSnap] = await Promise.allSettled([
           getDocs(query(collection(db, 'products'), orderBy('createdAt', 'desc'))),
           getDocs(query(collection(db, 'categories'), orderBy('order', 'asc'))),
           getDocs(query(collection(db, 'banners'), orderBy('order', 'asc'))),
@@ -10799,7 +11001,9 @@
           getDocs(query(collection(db, 'reviews'), orderBy('createdAt', 'desc'))),
           getDocs(collection(db, 'users')),
           getDocs(query(collection(db, 'inventoryLogs'), orderBy('createdAt', 'desc'), limit(100))),
-          getDocs(query(collection(db, 'notifications'), where('userId', '==', 'admin'), limit(100)))
+          getDocs(query(collection(db, 'notifications'), where('userId', '==', 'admin'), limit(100))),
+          getDocs(query(collection(db, 'newsletter_subscribers'), orderBy('createdAt', 'desc'), limit(500))),
+          getDocs(query(collection(db, 'newsletter_broadcasts'), orderBy('updatedAt', 'desc'), limit(50)))
         ]);
         if (pSnap.status === 'fulfilled') state.adminProducts = pSnap.value.docs.map((d) => ({ id: d.id, ...d.data() }));
         if (cSnap.status === 'fulfilled') state.adminCategories = cSnap.value.docs.map((d) => ({ id: d.id, ...d.data() }));
@@ -10817,7 +11021,10 @@
               return tb - ta;
             });
         }
+        if (subSnap.status === 'fulfilled') state.adminSubscribers = subSnap.value.docs.map((d) => ({ id: d.id, ...d.data() }));
+        if (bcSnap.status === 'fulfilled') state.adminBroadcasts = bcSnap.value.docs.map((d) => ({ id: d.id, ...d.data() }));
         updateAdminStockAlertIndicators();
+        updateAdminNewsletterBadge();
       } catch (err) {
         console.warn('Admin collections load:', err);
       }
@@ -10876,6 +11083,39 @@
     // Multi-Image Product Editor State (NO artificial limit on images!)
     let editorProductImages = [];
     let editingProductId = null;
+
+    function generateAutoSku(productName = '', categoryId = '') {
+      const existingSkus = new Set(
+        [...(state.adminProducts || []), ...(state.products || [])]
+          .map((x) => String(x?.sku || '').trim().toUpperCase())
+          .filter(Boolean)
+      );
+      const catClean = String(categoryId || '')
+        .replace(/fashion|wear|collection|items?/gi, '')
+        .replace(/[^a-zA-Z0-9]+/g, '')
+        .toUpperCase();
+      const catCode = (catClean || String(categoryId || '').replace(/[^a-zA-Z0-9]+/g, '').toUpperCase() || 'GEN').slice(0, 3);
+      const nameWords = String(productName || '')
+        .replace(/[^a-zA-Z0-9\s]+/g, ' ')
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean);
+      let nameCode = '';
+      if (nameWords.length >= 2) {
+        nameCode = (nameWords[0].slice(0, 2) + nameWords[1].slice(0, 2)).toUpperCase();
+      } else if (nameWords.length === 1) {
+        nameCode = nameWords[0].slice(0, 4).toUpperCase();
+      }
+      const basePrefix = nameCode ? `MSF-${catCode}-${nameCode}` : `MSF-${catCode}`;
+      const startNum = Math.max(1, (state.adminProducts || []).length + 1);
+      for (let i = 0; i < 500; i++) {
+        const seq = String(startNum + i).padStart(3, '0');
+        const candidate = `${basePrefix}-${seq}`.slice(0, 80);
+        if (!existingSkus.has(candidate)) return candidate;
+      }
+      const rand = Math.random().toString(36).slice(2, 6).toUpperCase();
+      return `${basePrefix}-${Date.now().toString().slice(-4)}${rand}`.slice(0, 80);
+    }
 
     function openAdminModal(title, html) {
       document.getElementById('admin-modal-title').textContent = title;
@@ -11062,7 +11302,13 @@
             <div class="form-grid-2">
               <div><label style="font-size:12px;font-weight:600;">Product Name (English) *</label><input type="text" id="pf-name" class="form-control" maxlength="200" required value="${esc(p.name || '')}" /></div>
               <div><label style="font-size:12px;font-weight:600;">Product Name (Bengali)</label><input type="text" id="pf-name-bn" class="form-control" maxlength="200" value="${esc(p.nameBn || '')}" /></div>
-              <div><label style="font-size:12px;font-weight:600;">SKU *</label><input type="text" id="pf-sku" class="form-control" maxlength="80" required value="${esc(p.sku || '')}" /></div>
+              <div>
+                <label style="font-size:12px;font-weight:600;">SKU * <span style="font-weight:400;color:var(--text-muted);">(${state.lang === 'bn' ? 'অটো জেনারেটেড' : 'Auto-generated'})</span></label>
+                <div style="display:flex;gap:6px;align-items:stretch;">
+                  <input type="text" id="pf-sku" class="form-control mono" maxlength="80" required value="${esc(editingProductId ? (p.sku || '') : (p.sku || generateAutoSku('', catOptions[0]?.id || 'mens-fashion')))}" style="flex:1;" />
+                  <button type="button" id="pf-sku-regen-btn" class="btn btn-outline btn-sm" style="white-space:nowrap;">${state.lang === 'bn' ? 'নতুন SKU' : 'Auto SKU'}</button>
+                </div>
+              </div>
               <div>
                 <label style="font-size:12px;font-weight:600;">Category *</label>
                 <select id="pf-cat" class="form-control" required>
@@ -11134,6 +11380,34 @@
           </form>
         `;
         updateAdminFirebaseSyncBanner();
+        {
+          const pfNameEl = document.getElementById('pf-name');
+          const pfCatEl = document.getElementById('pf-cat');
+          const pfSkuEl = document.getElementById('pf-sku');
+          const pfSkuRegenBtn = document.getElementById('pf-sku-regen-btn');
+          if (pfSkuEl) {
+            if (!editingProductId && !pfSkuEl.value.trim()) {
+              pfSkuEl.value = generateAutoSku(pfNameEl?.value || '', pfCatEl?.value || '');
+            }
+            pfSkuEl.addEventListener('input', () => {
+              pfSkuEl.dataset.manualEdited = pfSkuEl.value.trim() ? '1' : '0';
+            });
+            const refreshAutoSkuIfAllowed = () => {
+              if (!editingProductId && pfSkuEl.dataset.manualEdited !== '1') {
+                pfSkuEl.value = generateAutoSku(pfNameEl?.value || '', pfCatEl?.value || '');
+              }
+            };
+            if (pfNameEl) pfNameEl.addEventListener('input', refreshAutoSkuIfAllowed);
+            if (pfCatEl) pfCatEl.addEventListener('change', refreshAutoSkuIfAllowed);
+            if (pfSkuRegenBtn) {
+              pfSkuRegenBtn.addEventListener('click', () => {
+                pfSkuEl.dataset.manualEdited = '0';
+                pfSkuEl.value = generateAutoSku(pfNameEl?.value || '', pfCatEl?.value || '');
+                showToast(state.lang === 'bn' ? `নতুন SKU তৈরি হয়েছে: ${pfSkuEl.value}` : `Generated SKU: ${pfSkuEl.value}`, 'info');
+              });
+            }
+          }
+        }
         const showProductSaveError = (err, fallbackMsg = '') => {
           const errBox = document.getElementById('pf-save-error');
           if (!errBox) return;
@@ -11385,8 +11659,12 @@
           };
 
           const rawName = document.getElementById('pf-name').value.trim().slice(0, 200);
-          const rawSku = document.getElementById('pf-sku').value.trim().slice(0, 80);
           const catId = (document.getElementById('pf-cat').value || 'mens-fashion').trim().slice(0, 128);
+          let rawSku = document.getElementById('pf-sku').value.trim().slice(0, 80);
+          if (!rawSku) {
+            rawSku = generateAutoSku(rawName, catId);
+            document.getElementById('pf-sku').value = rawSku;
+          }
           if (!rawName || !rawSku || !catId) {
             showProductSaveError(new Error(
               state.lang === 'bn'
@@ -12559,9 +12837,10 @@
               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
                 <div>
                   <strong style="font-size:14px;display:block;">Live Embedded TikTok &amp; Instagram Posts</strong>
-                  <span style="font-size:12px;color:var(--text-muted);">Paste any TikTok video URL or Instagram Reel/Post URL below—the live video embeds directly on your homepage (image URL is optional).</span>
+                  <span style="font-size:12px;color:var(--text-muted);">TikTok (@msafashion20) newest uploads sync automatically. Click <strong>Sync Latest Videos</strong> to pull the latest posts into your saved feed, or paste any new Instagram Reel/TikTok URL below and Save.</span>
                 </div>
                 <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                  <button type="button" id="sc-sync-latest-btn" class="btn btn-primary btn-sm">Sync Latest Videos</button>
                   <button type="button" id="sc-reset-posts-btn" class="btn btn-outline btn-sm">Load Latest Defaults</button>
                   <button type="button" id="sc-add-post-btn" class="btn btn-outline btn-sm">+ Add Social Post</button>
                 </div>
@@ -12631,6 +12910,91 @@
           editablePosts.splice(Number(rmBtn.getAttribute('data-sc-remove')), 1);
           renderSocialPostRows();
         });
+        document.getElementById('sc-sync-latest-btn').addEventListener('click', async () => {
+          const syncBtn = document.getElementById('sc-sync-latest-btn');
+          const origText = syncBtn.textContent;
+          syncBtn.disabled = true;
+          syncBtn.textContent = state.lang === 'bn' ? 'সিঙ্ক হচ্ছে...' : 'Syncing...';
+          try {
+            const ttVal = document.getElementById('sc-tt')?.value?.trim() || s.tiktokUrl || OFFICIAL_TIKTOK;
+            const igVal = document.getElementById('sc-ig')?.value?.trim() || s.instagramUrl || OFFICIAL_INSTAGRAM;
+            const ttHandle = extractTikTokHandle(ttVal);
+            const igHandle = extractInstagramHandle(igVal);
+            const qs = new URLSearchParams({ tiktokHandle: ttHandle, igHandle, limit: '4', refresh: '1' });
+            const endpoints = [`/api/social/latest?${qs.toString()}`];
+            const cfBase = getCloudFunctionsBase();
+            if (cfBase) endpoints.push(`${cfBase}/socialLatest?${qs.toString()}`);
+
+            let liveData = null;
+            for (const endpoint of endpoints) {
+              try {
+                const r = await fetch(endpoint, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(10000) });
+                const ct = r.headers.get('content-type') || '';
+                if (r.ok && ct.includes('application/json')) {
+                  const j = await r.json();
+                  if (j && j.ok) { liveData = j; break; }
+                }
+              } catch {}
+            }
+
+            if (!liveData) {
+              showToast(state.lang === 'bn' ? 'লাইভ সার্ভার থেকে নতুন ভিডিও পাওয়া যায়নি' : 'Could not reach live social sync server', 'error');
+              return;
+            }
+
+            const existingIds = new Set(
+              editablePosts.map((row) => {
+                const parsed = parseSocialPostEmbed(row.postUrl, row.platform || 'tiktok');
+                return `${parsed.platform}:${parsed.contentId || String(row.postUrl || '').split('?')[0].toLowerCase()}`;
+              })
+            );
+
+            const incoming = [...(liveData.tiktok || []), ...(liveData.instagram || [])];
+            let addedCount = 0;
+            for (let i = incoming.length - 1; i >= 0; i--) {
+              const item = incoming[i];
+              const parsed = parseSocialPostEmbed(item.postUrl, item.platform);
+              const key = `${parsed.platform}:${parsed.contentId || String(item.postUrl || '').split('?')[0].toLowerCase()}`;
+              if (!existingIds.has(key)) {
+                existingIds.add(key);
+                editablePosts.unshift({
+                  id: item.id || `live_${parsed.platform}_${parsed.contentId || Date.now()}`,
+                  platform: parsed.platform,
+                  handle: item.handle || (parsed.platform === 'tiktok' ? `@${ttHandle}` : `@${igHandle}`),
+                  typeLabel: item.typeLabel || (parsed.platform === 'tiktok' ? 'Latest Video' : 'Latest Reel'),
+                  typeLabelBn: item.typeLabelBn || (parsed.platform === 'tiktok' ? 'সর্বশেষ ভিডিও' : 'সর্বশেষ রিলস'),
+                  imageUrl: item.imageUrl || item.thumbnailUrl || '',
+                  caption: item.caption || '',
+                  captionBn: item.captionBn || '',
+                  postUrl: item.postUrl || ''
+                });
+                addedCount++;
+              }
+            }
+            editablePosts = editablePosts.slice(0, 24);
+            renderSocialPostRows();
+            if (addedCount > 0) {
+              showToast(
+                state.lang === 'bn'
+                  ? `${addedCount}টি নতুন ভিডিও যুক্ত হয়েছে! স্থায়ীভাবে সেভ করতে "Save Social Settings" চাপুন।`
+                  : `Added ${addedCount} new latest video(s)! Click "Save Social Settings" to publish.`,
+                'success'
+              );
+            } else {
+              showToast(
+                liveData.instagramConfigured
+                  ? (state.lang === 'bn' ? 'সব সর্বশেষ ভিডিও আগেই যুক্ত আছে।' : 'All latest TikTok & Instagram videos are already up to date.')
+                  : (state.lang === 'bn'
+                    ? 'TikTok আপডেট করা আছে। Instagram-এর নতুন রিলস সরাসরি নিচে লিংক পেস্ট করে সেভ করুন।'
+                    : 'TikTok is up to date. Paste any new Instagram Reel URL below to add it.'),
+                'info'
+              );
+            }
+          } finally {
+            syncBtn.disabled = false;
+            syncBtn.textContent = origText;
+          }
+        });
         document.getElementById('sc-reset-posts-btn').addEventListener('click', () => {
           editablePosts = structuredClone(DEFAULT_SOCIAL_POSTS);
           renderSocialPostRows();
@@ -12686,6 +13050,8 @@
             socialPosts: cleanedPosts
           });
         });
+      } else if (tab === 'newsletter') {
+        renderAdminNewsletter(host);
       }
     }
 
@@ -12732,6 +13098,515 @@
       }
     }
 
+    function renderAdminNewsletter(host) {
+      const uniqueSubs = getUniqueNewsletterSubscribers();
+      const rawTotal = (state.adminSubscribers || []).length;
+      const broadcasts = state.adminBroadcasts || [];
+      const draftsCount = broadcasts.filter((b) => b.status === 'draft').length;
+      const sentCount = broadcasts.filter((b) => b.status === 'sent' || b.status === 'queued').length;
+      const activeDraft = state.activeBroadcastDraftId
+        ? broadcasts.find((b) => b.id === state.activeBroadcastDraftId) || null
+        : null;
+      const report = state.lastBroadcastReport;
+      const brand = state.settings.brandName || 'MS FASHION';
+
+      const formatSubDate = (val) => {
+        if (!val) return '-';
+        try {
+          const d = typeof val?.toDate === 'function' ? val.toDate() : new Date(val);
+          return Number.isNaN(d.getTime()) ? '-' : d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
+        } catch {
+          return '-';
+        }
+      };
+
+      host.innerHTML = `
+        <div class="kpi-grid" style="margin-bottom:16px;">
+          <div class="kpi-card">
+            <div class="kpi-label">Unique Subscribers</div>
+            <div class="kpi-value tabular-nums">${uniqueSubs.length}</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Total Signups</div>
+            <div class="kpi-value tabular-nums">${rawTotal}</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Saved Drafts</div>
+            <div class="kpi-value tabular-nums">${draftsCount}</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Sent Broadcasts</div>
+            <div class="kpi-value tabular-nums">${sentCount}</div>
+          </div>
+        </div>
+
+        ${report ? `
+          <div class="panel-box" style="margin-bottom:16px;background:#f8fafc;border-color:#cbd5e1;font-size:13px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+              <div>
+                <strong>Last Broadcast (${esc(report.subject)}):</strong>
+                ${report.mode === 'resend' || report.mode === 'webhook'
+                  ? `Delivered to ${report.recipientCount} subscriber(s) via ${esc(report.mode)}.`
+                  : `Saved &amp; queued for ${report.recipientCount} subscriber(s). Configure <code>RESEND_API_KEY</code> in server secrets for automated delivery, or launch your email client directly with BCC pre-filled.`}
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                ${report.mailtoUrl ? `<a href="${esc(report.mailtoUrl)}" class="btn btn-primary btn-sm">Open Email Client (BCC)</a>` : ''}
+                <button type="button" id="nl-dismiss-report" class="btn btn-outline btn-sm">Dismiss</button>
+              </div>
+            </div>
+          </div>
+        ` : ''}
+
+        <div class="checkout-grid" style="margin-bottom:18px;align-items:start;">
+          <form id="nl-broadcast-form" class="panel-box" style="display:flex;flex-direction:column;gap:12px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <div>
+                <h3 style="margin:0;font-size:16px;">${activeDraft ? `Edit Broadcast Draft` : 'Draft & Send Email Broadcast'}</h3>
+                <span style="font-size:12px;color:var(--text-muted);">${activeDraft ? `Loaded: ${esc(activeDraft.subject)}` : `Compose an update to send to your ${esc(brand)} newsletter subscribers.`}</span>
+              </div>
+              ${activeDraft ? `<button type="button" id="nl-new-draft-btn" class="btn btn-outline btn-sm">New Broadcast</button>` : ''}
+            </div>
+
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+              <span style="font-size:12px;color:var(--text-muted);font-weight:600;">Quick Templates:</span>
+              <button type="button" class="btn btn-outline btn-sm" data-nl-tpl="new-arrivals">New Collection</button>
+              <button type="button" class="btn btn-outline btn-sm" data-nl-tpl="flash-sale">Flash Offer</button>
+              <button type="button" class="btn btn-outline btn-sm" data-nl-tpl="restock">Back in Stock</button>
+            </div>
+
+            <div>
+              <label for="nl-subject" style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">Email Subject *</label>
+              <input type="text" id="nl-subject" class="form-control" maxlength="200" required placeholder="e.g. New Eid Collection Now Live at ${esc(brand)}" value="${esc(activeDraft?.subject || '')}" />
+            </div>
+
+            <div>
+              <label for="nl-body" style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">Email Message *</label>
+              <textarea id="nl-body" class="form-control" rows="8" maxlength="10000" required placeholder="Write your announcement, promo code, or new collection update...">${esc(activeDraft?.body || '')}</textarea>
+            </div>
+
+            <div style="padding:10px 12px;border:1px solid var(--border-hairline);border-radius:6px;background:var(--bg-surface);">
+              <div style="font-size:12px;font-weight:600;margin-bottom:6px;">Recipients</div>
+              <div style="display:flex;gap:14px;flex-wrap:wrap;font-size:13px;">
+                <label style="display:flex;align-items:center;gap:6px;">
+                  <input type="radio" name="nl-scope" value="all" checked />
+                  <span>All Unique Subscribers (${uniqueSubs.length})</span>
+                </label>
+                <label style="display:flex;align-items:center;gap:6px;">
+                  <input type="radio" name="nl-scope" value="selected" ${uniqueSubs.length === 0 ? 'disabled' : ''} />
+                  <span>Choose Specific Subscribers</span>
+                </label>
+              </div>
+              <div id="nl-selected-box" class="hidden" style="margin-top:10px;border-top:1px solid var(--border-hairline);padding-top:8px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+                  <span style="font-size:11.5px;color:var(--text-muted);" id="nl-picked-count">0 selected</span>
+                  <div style="display:flex;gap:6px;">
+                    <button type="button" id="nl-pick-all" class="btn btn-outline btn-sm" style="min-height:24px;padding:2px 8px;font-size:11px;">All</button>
+                    <button type="button" id="nl-pick-none" class="btn btn-outline btn-sm" style="min-height:24px;padding:2px 8px;font-size:11px;">Clear</button>
+                  </div>
+                </div>
+                <div style="max-height:150px;overflow-y:auto;display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:4px 10px;font-size:12px;">
+                  ${uniqueSubs.map((sub) => `
+                    <label style="display:flex;align-items:center;gap:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                      <input type="checkbox" class="nl-pick-cb" value="${esc(sub.email)}" checked />
+                      <span style="overflow:hidden;text-overflow:ellipsis;">${esc(sub.email)}</span>
+                    </label>
+                  `).join('')}
+                </div>
+              </div>
+            </div>
+
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button type="submit" id="nl-send-btn" class="btn btn-primary" ${uniqueSubs.length === 0 ? 'disabled' : ''}>Send Broadcast</button>
+              <button type="button" id="nl-save-draft-btn" class="btn btn-outline">Save Draft</button>
+              <button type="button" id="nl-preview-btn" class="btn btn-outline">Preview Email</button>
+            </div>
+          </form>
+
+          <div class="panel-box" style="display:flex;flex-direction:column;gap:12px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <h3 style="margin:0;font-size:16px;">Subscribers (${uniqueSubs.length})</h3>
+              <button type="button" id="nl-export-csv-btn" class="btn btn-outline btn-sm" ${uniqueSubs.length === 0 ? 'disabled' : ''}>Export CSV</button>
+            </div>
+
+            <form id="nl-add-sub-form" style="display:flex;gap:8px;flex-wrap:wrap;">
+              <input type="email" id="nl-add-email" class="form-control" style="flex:1;min-width:170px;" maxlength="160" required placeholder="Add subscriber email..." />
+              <button type="submit" class="btn btn-outline btn-sm">Add Subscriber</button>
+            </form>
+
+            <input type="search" id="nl-sub-search" class="form-control" placeholder="Search subscribers by email..." />
+
+            <div class="table-wrap" style="max-height:360px;overflow-y:auto;">
+              <table class="data-table">
+                <thead>
+                  <tr><th>Email</th><th>Subscribed</th><th style="text-align:right;">Action</th></tr>
+                </thead>
+                <tbody id="nl-subscribers-tbody">
+                  ${uniqueSubs.map((sub) => `
+                    <tr data-sub-email="${esc(sub.email)}">
+                      <td style="word-break:break-word;"><strong>${esc(sub.email)}</strong></td>
+                      <td style="white-space:nowrap;font-size:12px;color:var(--text-muted);">${esc(formatSubDate(sub.createdAt))}</td>
+                      <td style="text-align:right;">
+                        <button type="button" class="btn btn-outline btn-sm" style="color:var(--danger);min-height:28px;padding:2px 8px;" data-del-subscriber="${esc(sub.email)}">Remove</button>
+                      </td>
+                    </tr>
+                  `).join('') || '<tr><td colspan="3" style="color:var(--text-muted);">No newsletter subscribers yet. Visitors can sign up from the homepage Newsletter form or you can add subscribers above.</td></tr>'}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel-box">
+          <h3 style="margin:0 0 12px;font-size:16px;">Broadcast Drafts &amp; History (${broadcasts.length})</h3>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr><th>Subject</th><th>Status</th><th>Recipients</th><th>Delivery</th><th>Updated / Sent</th><th>Actions</th></tr>
+              </thead>
+              <tbody>
+                ${broadcasts.map((bc) => {
+                  const statusColor = bc.status === 'sent'
+                    ? 'background:#dcfce7;color:#166534;'
+                    : (bc.status === 'queued' ? 'background:#fef3c7;color:#92400e;' : 'background:#f4f4f5;color:#27272a;');
+                  const statusLabel = bc.status === 'sent' ? 'Sent' : (bc.status === 'queued' ? 'Queued' : 'Draft');
+                  return `
+                    <tr>
+                      <td><strong>${esc(bc.subject)}</strong></td>
+                      <td><span style="display:inline-block;padding:2px 8px;border-radius:4px;font-size:11px;font-weight:700;${statusColor}">${statusLabel}</span></td>
+                      <td class="tabular-nums">${Number(bc.recipientCount || 0)}</td>
+                      <td style="font-size:12px;color:var(--text-muted);">${esc(bc.deliveryMode || (bc.status === 'draft' ? 'Draft' : '-'))}</td>
+                      <td style="font-size:12px;color:var(--text-muted);white-space:nowrap;">${esc(formatSubDate(bc.updatedAt || bc.createdAt))}</td>
+                      <td style="display:flex;gap:6px;flex-wrap:wrap;">
+                        <button type="button" class="btn btn-outline btn-sm" data-load-broadcast="${esc(bc.id)}">${bc.status === 'draft' ? 'Edit Draft' : 'Reuse'}</button>
+                        <button type="button" class="btn btn-outline btn-sm" style="color:var(--danger);" data-del-broadcast="${esc(bc.id)}">Delete</button>
+                      </td>
+                    </tr>
+                  `;
+                }).join('') || '<tr><td colspan="6" style="color:var(--text-muted);">No drafts or broadcasts yet. Compose a message above to save a draft or send a broadcast.</td></tr>'}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `;
+
+      const getSelectedRecipients = () => {
+        const scope = document.querySelector('input[name="nl-scope"]:checked')?.value || 'all';
+        if (scope === 'selected') {
+          return [...document.querySelectorAll('.nl-pick-cb:checked')]
+            .map((cb) => cb.value.trim().toLowerCase())
+            .filter(Boolean);
+        }
+        return uniqueSubs.map((s) => s.email);
+      };
+
+      const updatePickedCount = () => {
+        const el = document.getElementById('nl-picked-count');
+        if (el) el.textContent = `${document.querySelectorAll('.nl-pick-cb:checked').length} selected`;
+      };
+
+      document.getElementById('nl-dismiss-report')?.addEventListener('click', () => {
+        state.lastBroadcastReport = null;
+        renderAdminNewsletter(host);
+      });
+
+      document.getElementById('nl-new-draft-btn')?.addEventListener('click', () => {
+        state.activeBroadcastDraftId = null;
+        renderAdminNewsletter(host);
+      });
+
+      document.querySelectorAll('input[name="nl-scope"]').forEach((radio) => {
+        radio.addEventListener('change', () => {
+          const box = document.getElementById('nl-selected-box');
+          if (box) box.classList.toggle('hidden', radio.value !== 'selected' || !radio.checked);
+          updatePickedCount();
+        });
+      });
+
+      document.querySelectorAll('.nl-pick-cb').forEach((cb) => cb.addEventListener('change', updatePickedCount));
+      document.getElementById('nl-pick-all')?.addEventListener('click', () => {
+        document.querySelectorAll('.nl-pick-cb').forEach((cb) => { cb.checked = true; });
+        updatePickedCount();
+      });
+      document.getElementById('nl-pick-none')?.addEventListener('click', () => {
+        document.querySelectorAll('.nl-pick-cb').forEach((cb) => { cb.checked = false; });
+        updatePickedCount();
+      });
+
+      const templates = {
+        'new-arrivals': {
+          subject: `New Arrivals Just Dropped at ${brand}`,
+          body: `Assalamu Alaikum,\n\nOur latest fashion collection is now live at ${brand}! Explore fresh menswear, womenswear, and everyday essentials crafted with premium fabrics.\n\nOrder online anytime with fast nationwide delivery & Cash on Delivery across Bangladesh.\n\nWarm regards,\n${brand} Team`
+        },
+        'flash-sale': {
+          subject: `Exclusive Subscriber Offer from ${brand}`,
+          body: `Hello Valued Subscriber,\n\nEnjoy special subscriber savings on selected styles this week at ${brand}. Shop your favorite sizes before stock runs out!\n\nFast Cash on Delivery available across Bangladesh.\n\nBest wishes,\n${brand} Team`
+        },
+        restock: {
+          subject: `Back in Stock — Top Picks at ${brand}`,
+          body: `Hello,\n\nPopular items from our bestselling collection have just been restocked at ${brand}. Visit the storefront today to grab yours.\n\nThank you for shopping with us!\n${brand} Team`
+        }
+      };
+      host.querySelectorAll('[data-nl-tpl]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const tpl = templates[btn.getAttribute('data-nl-tpl')];
+          if (!tpl) return;
+          document.getElementById('nl-subject').value = tpl.subject;
+          document.getElementById('nl-body').value = tpl.body;
+        });
+      });
+
+      document.getElementById('nl-preview-btn')?.addEventListener('click', () => {
+        const subject = document.getElementById('nl-subject').value.trim() || '(No Subject)';
+        const body = document.getElementById('nl-body').value.trim() || '(Empty message body)';
+        const recipients = getSelectedRecipients();
+        openAdminModal('Newsletter Email Preview', `
+          <div style="display:flex;flex-direction:column;gap:12px;">
+            <div style="font-size:12px;color:var(--text-muted);">
+              <strong>Recipients:</strong> ${recipients.length} subscriber(s) (sent privately via BCC)
+            </div>
+            <div style="border:1px solid var(--border-hairline);border-radius:8px;padding:18px;background:#ffffff;">
+              <div style="border-bottom:1px solid var(--border-hairline);padding-bottom:10px;margin-bottom:12px;font-weight:800;">${esc(brand)}</div>
+              <h3 style="margin:0 0 10px;font-size:18px;">${esc(subject)}</h3>
+              <div style="font-size:14px;line-height:1.6;white-space:pre-wrap;color:var(--text-primary);">${esc(body)}</div>
+              <hr style="border:none;border-top:1px solid var(--border-hairline);margin:16px 0 10px;" />
+              <div style="font-size:11.5px;color:var(--text-muted);">You received this email because you subscribed to ${esc(brand)} newsletter.</div>
+            </div>
+          </div>
+        `);
+      });
+
+      const persistBroadcastDoc = async ({ id, subject, body, status, recipientEmails, deliveryMode, sentAtIso = '' }) => {
+        await ensureFirebaseAdminSession();
+        const existing = id ? (state.adminBroadcasts || []).find((b) => b.id === id) : null;
+        const cleanId = (existing && existing.status === 'draft' && /^[a-zA-Z0-9_\-]+$/.test(existing.id))
+          ? existing.id
+          : `bc_${Date.now()}`;
+        const payload = {
+          id: cleanId,
+          subject: subject.slice(0, 200),
+          body: body.slice(0, 10000),
+          status,
+          recipientCount: recipientEmails.length,
+          recipientEmails: recipientEmails.slice(0, 500),
+          deliveryMode: String(deliveryMode || '').slice(0, 40),
+          createdBy: String(auth.currentUser?.email || auth.currentUser?.uid || 'admin').slice(0, 128),
+          sentAtIso: String(sentAtIso || '').slice(0, 40),
+          createdAt: existing && existing.status === 'draft' && existing.createdAt ? existing.createdAt : serverTimestamp(),
+          updatedAt: serverTimestamp()
+        };
+        await setDoc(doc(db, 'newsletter_broadcasts', cleanId), payload);
+        return cleanId;
+      };
+
+      document.getElementById('nl-save-draft-btn')?.addEventListener('click', async () => {
+        const subject = document.getElementById('nl-subject').value.trim();
+        const body = document.getElementById('nl-body').value.trim();
+        if (!subject || !body) {
+          showToast('Please enter both Subject and Email Message to save a draft.', 'error');
+          return;
+        }
+        const draftBtn = document.getElementById('nl-save-draft-btn');
+        draftBtn.disabled = true;
+        try {
+          const savedId = await persistBroadcastDoc({
+            id: state.activeBroadcastDraftId,
+            subject,
+            body,
+            status: 'draft',
+            recipientEmails: getSelectedRecipients(),
+            deliveryMode: 'draft'
+          });
+          state.activeBroadcastDraftId = savedId;
+          await loadAdminCollections();
+          renderAdminNewsletter(host);
+          showToast('Broadcast draft saved!', 'success');
+        } catch (err) {
+          showToast(formatFirebaseAdminError(err, 'Failed to save draft'), 'error');
+        } finally {
+          draftBtn.disabled = false;
+        }
+      });
+
+      document.getElementById('nl-broadcast-form')?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const subject = document.getElementById('nl-subject').value.trim();
+        const body = document.getElementById('nl-body').value.trim();
+        const recipients = getSelectedRecipients();
+        if (!subject || !body) {
+          showToast('Subject and Email Message are required.', 'error');
+          return;
+        }
+        if (!recipients.length) {
+          showToast('Please ensure at least one subscriber is selected.', 'error');
+          return;
+        }
+
+        const sendBtn = document.getElementById('nl-send-btn');
+        const origText = sendBtn.textContent;
+        sendBtn.disabled = true;
+        sendBtn.textContent = 'Sending...';
+        try {
+          await ensureFirebaseAdminSession();
+          const headers = { 'Content-Type': 'application/json' };
+          if (auth.currentUser) {
+            try {
+              const idToken = await auth.currentUser.getIdToken();
+              if (idToken) headers.Authorization = `Bearer ${idToken}`;
+            } catch {}
+          }
+
+          let dispatchResult = null;
+          try {
+            const res = await fetch('/api/newsletter/broadcast', {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({
+                sessionToken: state.adminSessionToken || '',
+                brandName: brand,
+                subject,
+                body,
+                recipients
+              })
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(data.error || 'Broadcast delivery failed');
+            dispatchResult = data;
+          } catch (apiErr) {
+            // Static-hosting fallback: construct mailto BCC link while still recording in Firestore
+            const bccList = recipients.slice(0, 50).join(',');
+            dispatchResult = {
+              ok: true,
+              mode: 'mailto_fallback',
+              recipientCount: recipients.length,
+              subject,
+              mailtoUrl: `mailto:?bcc=${encodeURIComponent(bccList)}&subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`,
+              sentAt: new Date().toISOString(),
+              fallbackReason: apiErr?.message || ''
+            };
+          }
+
+          const finalStatus = (dispatchResult.mode === 'resend' || dispatchResult.mode === 'webhook') ? 'sent' : 'queued';
+          await persistBroadcastDoc({
+            id: state.activeBroadcastDraftId,
+            subject,
+            body,
+            status: finalStatus,
+            recipientEmails: recipients,
+            deliveryMode: dispatchResult.mode,
+            sentAtIso: dispatchResult.sentAt || new Date().toISOString()
+          });
+
+          state.activeBroadcastDraftId = null;
+          state.lastBroadcastReport = dispatchResult;
+          await loadAdminCollections();
+          renderAdminNewsletter(host);
+
+          showToast(
+            finalStatus === 'sent'
+              ? `Broadcast sent to ${recipients.length} subscriber(s)!`
+              : `Broadcast queued for ${recipients.length} subscriber(s).`,
+            'success'
+          );
+        } catch (err) {
+          showToast(formatFirebaseAdminError(err, 'Broadcast failed'), 'error');
+        } finally {
+          sendBtn.disabled = false;
+          sendBtn.textContent = origText;
+        }
+      });
+
+      document.getElementById('nl-add-sub-form')?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const emailInp = document.getElementById('nl-add-email');
+        const email = String(emailInp?.value || '').trim().toLowerCase().slice(0, 160);
+        if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+          showToast('Please enter a valid email address.', 'error');
+          return;
+        }
+        if (uniqueSubs.some((s) => s.email === email)) {
+          showToast('This email is already subscribed.', 'info');
+          return;
+        }
+        try {
+          await ensureFirebaseAdminSession();
+          const subId = `${Date.now().toString(36)}_${email.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 96)}`.slice(0, 120);
+          await setDoc(doc(db, 'newsletter_subscribers', subId), {
+            email,
+            createdAt: serverTimestamp()
+          });
+          await loadAdminCollections();
+          renderAdminNewsletter(host);
+          showToast(`Added ${email} to newsletter subscribers!`, 'success');
+        } catch (err) {
+          showToast(formatFirebaseAdminError(err, 'Could not add subscriber'), 'error');
+        }
+      });
+
+      document.getElementById('nl-sub-search')?.addEventListener('input', (e) => {
+        const q = e.target.value.trim().toLowerCase();
+        document.querySelectorAll('#nl-subscribers-tbody tr[data-sub-email]').forEach((row) => {
+          const email = row.getAttribute('data-sub-email') || '';
+          row.style.display = (!q || email.includes(q)) ? '' : 'none';
+        });
+      });
+
+      document.getElementById('nl-export-csv-btn')?.addEventListener('click', () => {
+        const rows = [['Email', 'SubscribedDate']];
+        uniqueSubs.forEach((s) => rows.push([s.email, formatSubDate(s.createdAt)]));
+        downloadCsv('ms-fashion-subscribers.csv', rows);
+      });
+
+      host.querySelectorAll('[data-del-subscriber]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const targetEmail = btn.getAttribute('data-del-subscriber');
+          const subEntry = uniqueSubs.find((s) => s.email === targetEmail);
+          if (!subEntry) return;
+          btn.disabled = true;
+          try {
+            await ensureFirebaseAdminSession();
+            await Promise.all(subEntry.docIds.map((docId) => deleteDoc(doc(db, 'newsletter_subscribers', docId))));
+            await loadAdminCollections();
+            renderAdminNewsletter(host);
+            showToast(`Removed ${targetEmail}`, 'info');
+          } catch (err) {
+            btn.disabled = false;
+            showToast(formatFirebaseAdminError(err, 'Failed to remove subscriber'), 'error');
+          }
+        });
+      });
+
+      host.querySelectorAll('[data-load-broadcast]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const bcId = btn.getAttribute('data-load-broadcast');
+          const bc = (state.adminBroadcasts || []).find((x) => x.id === bcId);
+          if (!bc) return;
+          state.activeBroadcastDraftId = bc.status === 'draft' ? bc.id : null;
+          renderAdminNewsletter(host);
+          document.getElementById('nl-subject').value = bc.subject || '';
+          document.getElementById('nl-body').value = bc.body || '';
+          showToast(bc.status === 'draft' ? 'Draft loaded into composer' : 'Previous broadcast loaded as new draft', 'info');
+        });
+      });
+
+      host.querySelectorAll('[data-del-broadcast]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const bcId = btn.getAttribute('data-del-broadcast');
+          btn.disabled = true;
+          try {
+            await ensureFirebaseAdminSession();
+            await deleteDoc(doc(db, 'newsletter_broadcasts', bcId));
+            if (state.activeBroadcastDraftId === bcId) state.activeBroadcastDraftId = null;
+            await loadAdminCollections();
+            renderAdminNewsletter(host);
+            showToast('Broadcast deleted', 'info');
+          } catch (err) {
+            btn.disabled = false;
+            showToast(formatFirebaseAdminError(err, 'Delete failed'), 'error');
+          }
+        });
+      });
+    }
+
     function renderAdminReports(host) {
       host.innerHTML = `
         <div class="panel-box" style="margin-bottom:16px;">
@@ -12746,6 +13621,7 @@
             <button type="button" class="btn btn-outline btn-sm" data-export-csv="bestsellers">Export Best Sellers CSV</button>
             <button type="button" class="btn btn-outline btn-sm" data-export-csv="lowstock">Export Low Stock CSV</button>
             <button type="button" class="btn btn-outline btn-sm" data-export-csv="customers">Export Customers CSV</button>
+            <button type="button" class="btn btn-outline btn-sm" data-export-csv="subscribers">Export Newsletter Subscribers CSV</button>
             <button type="button" class="btn btn-outline btn-sm" data-export-csv="cancellations">Export Cancellations CSV</button>
             <button type="button" class="btn btn-outline btn-sm" data-export-csv="coupons">Export Coupons CSV</button>
           </div>
@@ -13699,6 +14575,13 @@
           const rows = [['Name', 'Email', 'Phone', 'District', 'Address']];
           state.adminCustomers.forEach((u) => rows.push([u.name, u.email, u.phone, u.district, u.address]));
           downloadCsv('ms-fashion-customers.csv', rows);
+        } else if (type === 'subscribers') {
+          const rows = [['Email', 'SubscribedDate']];
+          getUniqueNewsletterSubscribers().forEach((s) => {
+            const d = s.createdAt?.toDate ? s.createdAt.toDate().toISOString() : String(s.createdAt || '');
+            rows.push([s.email, d]);
+          });
+          downloadCsv('ms-fashion-subscribers.csv', rows);
         } else if (type === 'cancellations') {
           const rows = [['OrderID', 'Customer', 'Phone', 'Total', 'Status']];
           state.adminOrders.filter((o) => ['Cancelled', 'Returned'].includes(o.orderStatus)).forEach((o) => rows.push([o.orderId, o.customerName, o.phone, o.finalTotal, o.orderStatus]));

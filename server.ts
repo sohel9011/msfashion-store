@@ -337,6 +337,159 @@ async function startServer() {
     });
   });
 
+  const NEWSLETTER_OUTBOX_FILE = path.resolve(process.cwd(), '.newsletter-outbox.json');
+
+  app.post('/api/newsletter/broadcast', async (req, res) => {
+    const isAuthorized = await verifyAdminRequest(req);
+    if (!isAuthorized) {
+      return res.status(403).json({ error: 'Unauthorized admin session' });
+    }
+
+    const rawSubject = String(req.body?.subject || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 200);
+    const rawBody = String(req.body?.body || '').trim().slice(0, 10000);
+    const brandName = String(req.body?.brandName || 'MS FASHION').replace(/[\r\n]+/g, ' ').trim().slice(0, 100) || 'MS FASHION';
+    if (!rawSubject || !rawBody) {
+      return res.status(400).json({ error: 'Broadcast subject and message body are required' });
+    }
+
+    const rawRecipients: unknown[] = Array.isArray(req.body?.recipients) ? req.body.recipients : [];
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+    const uniqueRecipients = [...new Set(
+      rawRecipients
+        .map((r) => String(r || '').trim().toLowerCase().slice(0, 160))
+        .filter((e) => emailRegex.test(e))
+    )].slice(0, 500);
+
+    if (!uniqueRecipients.length) {
+      return res.status(400).json({ error: 'At least one valid subscriber email is required' });
+    }
+
+    const escapeHtml = (s: string) => s
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+
+    const htmlParagraphs = escapeHtml(rawBody).replace(/\r?\n/g, '<br/>');
+    const htmlBody = `
+      <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:#111111;max-width:640px;margin:0 auto;padding:24px;border:1px solid #e4e4e7;border-radius:8px;background:#ffffff;">
+        <div style="border-bottom:1px solid #e4e4e7;padding-bottom:12px;margin-bottom:16px;">
+          <strong style="font-size:16px;letter-spacing:0.04em;">${escapeHtml(brandName)}</strong>
+        </div>
+        <h2 style="margin:0 0 12px;font-size:20px;line-height:1.3;">${escapeHtml(rawSubject)}</h2>
+        <div style="font-size:14px;line-height:1.65;color:#27272a;">${htmlParagraphs}</div>
+        <hr style="border:none;border-top:1px solid #e4e4e7;margin:20px 0 12px;" />
+        <p style="margin:0;font-size:12px;color:#71717a;">You are receiving this update because you subscribed to ${escapeHtml(brandName)} newsletter.</p>
+      </div>
+    `;
+
+    const resendKey = String(process.env.RESEND_API_KEY || '').trim();
+    if (resendKey) {
+      try {
+        const fromAddr = process.env.ALERT_FROM_EMAIL || `${brandName} <onboarding@resend.dev>`;
+        const sentIds: string[] = [];
+        // Send in BCC batches of 45 to respect provider limits and protect subscriber email privacy
+        for (let i = 0; i < uniqueRecipients.length; i += 45) {
+          const batch = uniqueRecipients.slice(i, i + 45);
+          const resendResp = await fetch('https://api.resend.com/emails', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${resendKey}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              from: fromAddr,
+              to: [BOOTSTRAP_ADMIN_EMAIL],
+              bcc: batch,
+              subject: rawSubject,
+              text: rawBody,
+              html: htmlBody,
+            }),
+          });
+          const resendData = (await resendResp.json().catch(() => ({}))) as { id?: string; message?: string };
+          if (!resendResp.ok) {
+            return res.status(502).json({ error: resendData.message || 'Email provider rejected broadcast' });
+          }
+          if (resendData.id) sentIds.push(resendData.id);
+        }
+        return res.json({
+          ok: true,
+          mode: 'resend',
+          recipientCount: uniqueRecipients.length,
+          subject: rawSubject,
+          ids: sentIds,
+          sentAt: new Date().toISOString(),
+        });
+      } catch (err) {
+        return res.status(502).json({ error: err instanceof Error ? err.message : 'Broadcast delivery failed' });
+      }
+    }
+
+    const webhookUrl = String(process.env.NEWSLETTER_WEBHOOK_URL || process.env.ALERT_WEBHOOK_URL || '').trim();
+    if (webhookUrl) {
+      try {
+        const whResp = await fetch(webhookUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            type: 'newsletter_broadcast',
+            brandName,
+            subject: rawSubject,
+            text: rawBody,
+            html: htmlBody,
+            recipients: uniqueRecipients,
+          }),
+        });
+        if (whResp.ok) {
+          return res.json({
+            ok: true,
+            mode: 'webhook',
+            recipientCount: uniqueRecipients.length,
+            subject: rawSubject,
+            sentAt: new Date().toISOString(),
+          });
+        }
+      } catch {
+        // fall through to local outbox + mailto fallback
+      }
+    }
+
+    let existingOutbox: unknown[] = [];
+    try {
+      if (fs.existsSync(NEWSLETTER_OUTBOX_FILE)) {
+        const parsed = JSON.parse(fs.readFileSync(NEWSLETTER_OUTBOX_FILE, 'utf8'));
+        if (Array.isArray(parsed)) existingOutbox = parsed;
+      }
+    } catch {
+      existingOutbox = [];
+    }
+    const sentAt = new Date().toISOString();
+    const entry = {
+      id: `nl_${Date.now()}`,
+      subject: rawSubject,
+      text: rawBody,
+      recipientCount: uniqueRecipients.length,
+      recipients: uniqueRecipients,
+      createdAt: sentAt,
+    };
+    try {
+      fs.writeFileSync(NEWSLETTER_OUTBOX_FILE, JSON.stringify([entry, ...existingOutbox].slice(0, 50), null, 2));
+    } catch {
+      // ignore read-only disk environments
+    }
+
+    const bccList = uniqueRecipients.slice(0, 50).join(',');
+    const mailtoUrl = `mailto:?bcc=${encodeURIComponent(bccList)}&subject=${encodeURIComponent(rawSubject)}&body=${encodeURIComponent(rawBody)}`;
+    return res.json({
+      ok: true,
+      mode: 'mailto_fallback',
+      recipientCount: uniqueRecipients.length,
+      subject: rawSubject,
+      mailtoUrl,
+      sentAt,
+    });
+  });
+
   app.get('/api/social/oembed', async (req, res) => {
     const rawUrl = String(req.query.url || '').trim();
     if (!rawUrl) {
@@ -394,6 +547,215 @@ async function startServer() {
       });
     }
   });
+
+  const socialLatestCache = new Map<string, { expiresAt: number; payload: Record<string, unknown> }>();
+
+  app.get('/api/social/latest', async (req, res) => {
+    const cleanHandle = (raw: unknown, fallback: string) => {
+      const cleaned = String(raw || '').trim().replace(/^@+/, '').replace(/[^a-zA-Z0-9._]/g, '').slice(0, 60);
+      return cleaned || fallback;
+    };
+    const ttHandle = cleanHandle(req.query.tiktokHandle, 'msafashion20');
+    const igHandle = cleanHandle(req.query.igHandle, 'msfas_ion20');
+    const limitRaw = Number(req.query.limit || 4);
+    const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(8, Math.floor(limitRaw))) : 4;
+    const forceRefresh = String(req.query.refresh || '') === '1';
+
+    const cacheKey = `${ttHandle}|${igHandle}|${limit}`;
+    const cached = socialLatestCache.get(cacheKey);
+    if (!forceRefresh && cached && cached.expiresAt > Date.now()) {
+      return res.json(cached.payload);
+    }
+
+    const extractTikTokIds = (html: string) => {
+      const unique = new Set<string>();
+      for (const m of html.matchAll(/\/video\/(\d{15,24})/g)) {
+        if (m[1]) unique.add(m[1]);
+      }
+      return [...unique].sort((a, b) => {
+        try {
+          const ba = BigInt(a);
+          const bb = BigInt(b);
+          return bb > ba ? 1 : bb < ba ? -1 : 0;
+        } catch {
+          return b.localeCompare(a);
+        }
+      });
+    };
+
+    const snowflakeToIso = (id: string) => {
+      try {
+        const sec = Number(BigInt(id) >> 32n);
+        if (sec > 1400000000 && sec < 2500000000) {
+          return new Date(sec * 1000).toISOString();
+        }
+      } catch {
+        // ignore invalid BigInt
+      }
+      return '';
+    };
+
+    const tiktokPosts: Array<Record<string, unknown>> = [];
+    const instagramPosts: Array<Record<string, unknown>> = [];
+
+    // 1. Live TikTok profile feed (embed endpoint exposes public video IDs cleanly)
+    try {
+      let videoIds: string[] = [];
+      const ttUrls = [
+        `https://www.tiktok.com/embed/@${encodeURIComponent(ttHandle)}`,
+        `https://www.tiktok.com/@${encodeURIComponent(ttHandle)}`,
+      ];
+      for (const url of ttUrls) {
+        try {
+          const resp = await fetch(url, {
+            headers: {
+              'User-Agent': 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)',
+              Accept: 'text/html,application/xhtml+xml',
+              'Accept-Language': 'en-US,en;q=0.9',
+            },
+            signal: AbortSignal.timeout(9000),
+          });
+          if (resp.ok) {
+            const html = await resp.text();
+            const found = extractTikTokIds(html);
+            if (found.length) {
+              videoIds = found;
+              break;
+            }
+          }
+        } catch {
+          // try next TikTok endpoint
+        }
+      }
+
+      const topIds = videoIds.slice(0, limit);
+      const enriched = await Promise.allSettled(
+        topIds.map(async (videoId) => {
+          const postUrl = `https://www.tiktok.com/@${ttHandle}/video/${videoId}`;
+          let title = '';
+          let thumbnailUrl = '';
+          let authorName = `@${ttHandle}`;
+          let authorUrl = `https://www.tiktok.com/@${ttHandle}`;
+          try {
+            const oeResp = await fetch(`https://www.tiktok.com/oembed?url=${encodeURIComponent(postUrl)}`, {
+              headers: {
+                'User-Agent': 'Mozilla/5.0 (compatible; MSFashionStorefront/1.0)',
+                Accept: 'application/json',
+              },
+              signal: AbortSignal.timeout(4000),
+            });
+            if (oeResp.ok) {
+              const oe = (await oeResp.json()) as Record<string, unknown>;
+              if (typeof oe.title === 'string' && oe.title.trim()) title = oe.title.trim();
+              if (typeof oe.thumbnail_url === 'string' && oe.thumbnail_url.trim()) thumbnailUrl = oe.thumbnail_url.trim();
+              if (typeof oe.author_name === 'string' && oe.author_name.trim()) {
+                authorName = `@${oe.author_name.trim().replace(/^@/, '')}`;
+              }
+              if (typeof oe.author_url === 'string' && oe.author_url.trim()) authorUrl = oe.author_url.trim();
+            }
+          } catch {
+            // optional oEmbed metadata fallback
+          }
+
+          return {
+            id: `tt_live_${videoId}`,
+            platform: 'tiktok',
+            handle: authorName,
+            authorUrl,
+            contentId: videoId,
+            createdAtIso: snowflakeToIso(videoId),
+            typeLabel: 'Latest Video',
+            typeLabelBn: 'সর্বশেষ ভিডিও',
+            title,
+            caption: title,
+            captionBn: title,
+            thumbnailUrl,
+            imageUrl: thumbnailUrl,
+            postUrl,
+            embedUrl: `https://www.tiktok.com/player/v1/${videoId}?embed_from=oembed&music_info=1&description=1&controls=1&play_button=1&volume_control=1&fullscreen_button=1&rel=0&muted=1&loop=1&autoplay=0`,
+            oembedFetched: true,
+            liveDiscovered: true,
+          };
+        })
+      );
+
+      for (const r of enriched) {
+        if (r.status === 'fulfilled' && r.value) tiktokPosts.push(r.value);
+      }
+    } catch {
+      // non-fatal TikTok error
+    }
+
+    // 2. Optional Instagram Graph API feed (requires INSTAGRAM_ACCESS_TOKEN env secret)
+    const igToken = String(process.env.INSTAGRAM_ACCESS_TOKEN || '').trim();
+    if (igToken) {
+      try {
+        const igResp = await fetch(
+          `https://graph.instagram.com/me/media?fields=id,caption,media_type,media_url,thumbnail_url,permalink,timestamp&limit=${limit}&access_token=${encodeURIComponent(igToken)}`,
+          {
+            headers: { Accept: 'application/json' },
+            signal: AbortSignal.timeout(8000),
+          }
+        );
+        if (igResp.ok) {
+          const igJson = (await igResp.json()) as { data?: Array<Record<string, unknown>> };
+          const items = Array.isArray(igJson?.data) ? igJson.data : [];
+          for (const item of items) {
+            const permalink = typeof item.permalink === 'string' ? item.permalink.trim() : '';
+            if (!/^https?:\/\/(?:www\.)?instagram\.com\//i.test(permalink)) continue;
+            const igMatch = permalink.match(/instagram\.com\/(?:[^/?#]+\/)?(reel|reels|p|tv)\/([A-Za-z0-9_-]+)/i);
+            const kindRaw = igMatch ? igMatch[1].toLowerCase() : 'reel';
+            const kind = kindRaw === 'reels' ? 'reel' : kindRaw;
+            const code = igMatch ? igMatch[2] : String(item.id || '');
+            const captionText = typeof item.caption === 'string' ? item.caption.trim().slice(0, 300) : '';
+            const thumb = typeof item.thumbnail_url === 'string' && item.thumbnail_url.trim()
+              ? item.thumbnail_url.trim()
+              : (typeof item.media_url === 'string' ? item.media_url.trim() : '');
+            instagramPosts.push({
+              id: `ig_live_${code}`,
+              platform: 'instagram',
+              handle: `@${igHandle}`,
+              authorUrl: `https://www.instagram.com/${igHandle}/`,
+              contentId: code,
+              createdAtIso: typeof item.timestamp === 'string' ? item.timestamp : '',
+              typeLabel: kind === 'reel' ? 'Latest Reel' : 'Latest Post',
+              typeLabelBn: kind === 'reel' ? 'সর্বশেষ রিলস' : 'সর্বশেষ পোস্ট',
+              title: captionText,
+              caption: captionText,
+              captionBn: captionText,
+              thumbnailUrl: thumb,
+              imageUrl: thumb,
+              postUrl: permalink,
+              embedUrl: code ? `https://www.instagram.com/${kind}/${code}/embed/` : '',
+              oembedFetched: true,
+              liveDiscovered: true,
+            });
+          }
+        }
+      } catch {
+        // non-fatal Instagram Graph API error
+      }
+    }
+
+    const payload = {
+      ok: true,
+      syncedAt: new Date().toISOString(),
+      tiktokHandle: `@${ttHandle}`,
+      igHandle: `@${igHandle}`,
+      instagramConfigured: Boolean(igToken),
+      tiktok: tiktokPosts,
+      instagram: instagramPosts,
+    };
+
+    socialLatestCache.set(cacheKey, {
+      expiresAt: Date.now() + 45_000,
+      payload,
+    });
+
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json(payload);
+  });
+
 
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {

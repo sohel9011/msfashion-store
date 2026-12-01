@@ -366,6 +366,27 @@ service cloud.firestore {
         data.createdAt == request.time;
     }
 
+    function isValidNewsletterBroadcast(data, broadcastId) {
+      return data.keys().hasAll([
+          'id', 'subject', 'body', 'status', 'recipientCount', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'subject', 'body', 'status', 'recipientCount', 'recipientEmails',
+          'deliveryMode', 'createdBy', 'sentAtIso', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id == broadcastId &&
+        isNonEmptyString(data.subject, 200) &&
+        isNonEmptyString(data.body, 10000) &&
+        data.status in ['draft', 'sent', 'queued'] &&
+        data.recipientCount is number && data.recipientCount >= 0 &&
+        (!('recipientEmails' in data) || isStringList(data.recipientEmails, 500)) &&
+        (!('deliveryMode' in data) || isOptionalString(data.deliveryMode, 40)) &&
+        (!('createdBy' in data) || isOptionalString(data.createdBy, 128)) &&
+        (!('sentAtIso' in data) || isOptionalString(data.sentAtIso, 40)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     // --- Collection Rules ---
 
     match /admins/{uid} {
@@ -542,6 +563,18 @@ service cloud.firestore {
     match /newsletter_subscribers/{subId} {
       allow get, list, update, delete: if isAdmin();
       allow create: if isValidId(subId) && isValidNewsletter(incoming());
+    }
+
+    match /newsletter_broadcasts/{broadcastId} {
+      allow get: if isValidId(broadcastId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(broadcastId) && isAdmin() && isValidNewsletterBroadcast(incoming(), broadcastId) &&
+        incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(broadcastId) && isAdmin() && isValidNewsletterBroadcast(incoming(), broadcastId) &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(broadcastId) && isAdmin();
     }
 
     match /test/connection {

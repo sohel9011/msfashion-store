@@ -524,3 +524,188 @@ exports.updateOrderStatus = onRequest((req, res) => {
     }
   });
 });
+
+exports.socialLatest = onRequest((req, res) => {
+  cors(req, res, async () => {
+    if (req.method !== 'GET') {
+      return res.status(405).json({ error: 'Method not allowed' });
+    }
+    const cleanHandle = (raw, fallback) => {
+      const cleaned = String(raw || '').trim().replace(/^@+/, '').replace(/[^a-zA-Z0-9._]/g, '').slice(0, 60);
+      return cleaned || fallback;
+    };
+    const ttHandle = cleanHandle(req.query.tiktokHandle, 'msafashion20');
+    const igHandle = cleanHandle(req.query.igHandle, 'msfas_ion20');
+    const limitRaw = Number(req.query.limit || 4);
+    const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(8, Math.floor(limitRaw))) : 4;
+
+    const extractTikTokIds = (html) => {
+      const unique = new Set();
+      for (const m of html.matchAll(/\/video\/(\d{15,24})/g)) {
+        if (m[1]) unique.add(m[1]);
+      }
+      return [...unique].sort((a, b) => {
+        try {
+          const ba = BigInt(a);
+          const bb = BigInt(b);
+          return bb > ba ? 1 : bb < ba ? -1 : 0;
+        } catch {
+          return b.localeCompare(a);
+        }
+      });
+    };
+
+    const snowflakeToIso = (id) => {
+      try {
+        const sec = Number(BigInt(id) >> 32n);
+        if (sec > 1400000000 && sec < 2500000000) {
+          return new Date(sec * 1000).toISOString();
+        }
+      } catch {}
+      return '';
+    };
+
+    const tiktokPosts = [];
+    const instagramPosts = [];
+
+    try {
+      let videoIds = [];
+      const ttUrls = [
+        `https://www.tiktok.com/embed/@${encodeURIComponent(ttHandle)}`,
+        `https://www.tiktok.com/@${encodeURIComponent(ttHandle)}`,
+      ];
+      for (const url of ttUrls) {
+        try {
+          const resp = await fetch(url, {
+            headers: {
+              'User-Agent': 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)',
+              Accept: 'text/html,application/xhtml+xml',
+              'Accept-Language': 'en-US,en;q=0.9',
+            },
+            signal: AbortSignal.timeout(9000),
+          });
+          if (resp.ok) {
+            const html = await resp.text();
+            const found = extractTikTokIds(html);
+            if (found.length) {
+              videoIds = found;
+              break;
+            }
+          }
+        } catch {}
+      }
+
+      const topIds = videoIds.slice(0, limit);
+      const settled = await Promise.allSettled(
+        topIds.map(async (videoId) => {
+          const postUrl = `https://www.tiktok.com/@${ttHandle}/video/${videoId}`;
+          let title = '';
+          let thumbnailUrl = '';
+          let authorName = `@${ttHandle}`;
+          let authorUrl = `https://www.tiktok.com/@${ttHandle}`;
+          try {
+            const oeResp = await fetch(`https://www.tiktok.com/oembed?url=${encodeURIComponent(postUrl)}`, {
+              headers: {
+                'User-Agent': 'Mozilla/5.0 (compatible; MSFashionStorefront/1.0)',
+                Accept: 'application/json',
+              },
+              signal: AbortSignal.timeout(4000),
+            });
+            if (oeResp.ok) {
+              const oe = await oeResp.json();
+              if (typeof oe.title === 'string' && oe.title.trim()) title = oe.title.trim();
+              if (typeof oe.thumbnail_url === 'string' && oe.thumbnail_url.trim()) thumbnailUrl = oe.thumbnail_url.trim();
+              if (typeof oe.author_name === 'string' && oe.author_name.trim()) {
+                authorName = `@${oe.author_name.trim().replace(/^@/, '')}`;
+              }
+              if (typeof oe.author_url === 'string' && oe.author_url.trim()) authorUrl = oe.author_url.trim();
+            }
+          } catch {}
+
+          return {
+            id: `tt_live_${videoId}`,
+            platform: 'tiktok',
+            handle: authorName,
+            authorUrl,
+            contentId: videoId,
+            createdAtIso: snowflakeToIso(videoId),
+            typeLabel: 'Latest Video',
+            typeLabelBn: 'সর্বশেষ ভিডিও',
+            title,
+            caption: title,
+            captionBn: title,
+            thumbnailUrl,
+            imageUrl: thumbnailUrl,
+            postUrl,
+            embedUrl: `https://www.tiktok.com/player/v1/${videoId}?embed_from=oembed&music_info=1&description=1&controls=1&play_button=1&volume_control=1&fullscreen_button=1&rel=0&muted=1&loop=1&autoplay=0`,
+            oembedFetched: true,
+            liveDiscovered: true,
+          };
+        })
+      );
+      for (const r of settled) {
+        if (r.status === 'fulfilled' && r.value) tiktokPosts.push(r.value);
+      }
+    } catch {}
+
+    const igToken = String(process.env.INSTAGRAM_ACCESS_TOKEN || '').trim();
+    if (igToken) {
+      try {
+        const igResp = await fetch(
+          `https://graph.instagram.com/me/media?fields=id,caption,media_type,media_url,thumbnail_url,permalink,timestamp&limit=${limit}&access_token=${encodeURIComponent(igToken)}`,
+          {
+            headers: { Accept: 'application/json' },
+            signal: AbortSignal.timeout(8000),
+          }
+        );
+        if (igResp.ok) {
+          const igJson = await igResp.json();
+          const items = Array.isArray(igJson?.data) ? igJson.data : [];
+          for (const item of items) {
+            const permalink = typeof item.permalink === 'string' ? item.permalink.trim() : '';
+            if (!/^https?:\/\/(?:www\.)?instagram\.com\//i.test(permalink)) continue;
+            const igMatch = permalink.match(/instagram\.com\/(?:[^/?#]+\/)?(reel|reels|p|tv)\/([A-Za-z0-9_-]+)/i);
+            const kindRaw = igMatch ? igMatch[1].toLowerCase() : 'reel';
+            const kind = kindRaw === 'reels' ? 'reel' : kindRaw;
+            const code = igMatch ? igMatch[2] : String(item.id || '');
+            const captionText = typeof item.caption === 'string' ? item.caption.trim().slice(0, 300) : '';
+            const thumb = (typeof item.thumbnail_url === 'string' && item.thumbnail_url.trim())
+              ? item.thumbnail_url.trim()
+              : (typeof item.media_url === 'string' ? item.media_url.trim() : '');
+            instagramPosts.push({
+              id: `ig_live_${code}`,
+              platform: 'instagram',
+              handle: `@${igHandle}`,
+              authorUrl: `https://www.instagram.com/${igHandle}/`,
+              contentId: code,
+              createdAtIso: typeof item.timestamp === 'string' ? item.timestamp : '',
+              typeLabel: kind === 'reel' ? 'Latest Reel' : 'Latest Post',
+              typeLabelBn: kind === 'reel' ? 'সর্বশেষ রিলস' : 'সর্বশেষ পোস্ট',
+              title: captionText,
+              caption: captionText,
+              captionBn: captionText,
+              thumbnailUrl: thumb,
+              imageUrl: thumb,
+              postUrl: permalink,
+              embedUrl: code ? `https://www.instagram.com/${kind}/${code}/embed/` : '',
+              oembedFetched: true,
+              liveDiscovered: true,
+            });
+          }
+        }
+      } catch {}
+    }
+
+    res.set('Cache-Control', 'no-store');
+    return res.status(200).json({
+      ok: true,
+      syncedAt: new Date().toISOString(),
+      tiktokHandle: `@${ttHandle}`,
+      igHandle: `@${igHandle}`,
+      instagramConfigured: Boolean(igToken),
+      tiktok: tiktokPosts,
+      instagram: instagramPosts,
+    });
+  });
+});
+
