@@ -4715,10 +4715,14 @@
       }
     }
 
+    const DEFAULT_STEADFAST_RELAY_URL = 'https://msfashion-freecloudflareworkerrelayforsteadfast.sohel901190.workers.dev';
+
     function getSteadfastRelayBase() {
       const fromSettings = normalizeSteadfastRelayUrl(state.settings?.steadfastRelayUrl || '');
       if (fromSettings) return fromSettings;
-      return normalizeSteadfastRelayUrl(localStorage.getItem('msf_steadfast_relay_url') || '');
+      const fromLocal = normalizeSteadfastRelayUrl(localStorage.getItem('msf_steadfast_relay_url') || '');
+      if (fromLocal) return fromLocal;
+      return DEFAULT_STEADFAST_RELAY_URL;
     }
 
     function getSteadfastApiUrl(endpointPath) {
@@ -5068,7 +5072,7 @@ export default {
       dhakaDeliveryEstimate: '1-2 Days',
       outsideDhakaDeliveryEstimate: '2-4 Days',
       defaultCourier: 'Steadfast / Pathao',
-      steadfastRelayUrl: '',
+      steadfastRelayUrl: DEFAULT_STEADFAST_RELAY_URL,
       steadfastAutoSend: true,
       districtCharges: {},
       paymentMethods: {
