@@ -758,6 +758,8 @@ async function startServer() {
 
 
   const STOREFRONT_CACHE_FILE = path.resolve(process.cwd(), '.msf-storefront-cache.json');
+  const CATALOG_JSON_FILE = path.resolve(process.cwd(), 'catalog.json');
+  const DEFAULT_STEADFAST_RELAY_URL = 'https://msfashion-freecloudflareworkerrelayforsteadfast.sohel901190.workers.dev';
   const STOREFRONT_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours in-memory + disk cache
   let storefrontCatalogMemoryCache: {
     expiresAt: number;
@@ -816,10 +818,15 @@ async function startServer() {
 
   function sanitizePublicCatalogPayload(raw: Record<string, unknown>): Record<string, unknown> {
     const rawSettings = raw.settings && typeof raw.settings === 'object' ? { ...(raw.settings as Record<string, unknown>) } : null;
-    if (rawSettings && rawSettings.stockAlertConfig && typeof rawSettings.stockAlertConfig === 'object') {
-      const sac = { ...(rawSettings.stockAlertConfig as Record<string, unknown>) };
-      delete sac.alertEmail;
-      rawSettings.stockAlertConfig = sac;
+    if (rawSettings) {
+      if (!rawSettings.steadfastRelayUrl) {
+        rawSettings.steadfastRelayUrl = DEFAULT_STEADFAST_RELAY_URL;
+      }
+      if (rawSettings.stockAlertConfig && typeof rawSettings.stockAlertConfig === 'object') {
+        const sac = { ...(rawSettings.stockAlertConfig as Record<string, unknown>) };
+        delete sac.alertEmail;
+        rawSettings.stockAlertConfig = sac;
+      }
     }
     return {
       ok: true,
@@ -855,6 +862,22 @@ async function startServer() {
     };
     try {
       fs.writeFileSync(STOREFRONT_CACHE_FILE, JSON.stringify(clean));
+    } catch {
+      // ignore read-only disk environments
+    }
+    try {
+      if (Array.isArray(clean.products) && clean.products.length > 0) {
+        const staticSnapshot = {
+          savedAt: Date.now(),
+          cachedAt: clean.cachedAt,
+          settings: clean.settings,
+          categories: clean.categories,
+          banners: clean.banners,
+          products: clean.products,
+          reviews: clean.reviews,
+        };
+        fs.writeFileSync(CATALOG_JSON_FILE, JSON.stringify(staticSnapshot, null, 2));
+      }
     } catch {
       // ignore read-only disk environments
     }

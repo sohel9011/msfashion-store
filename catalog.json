@@ -1,6 +1,6 @@
 {
-  "savedAt": 1796304506912,
-  "cachedAt": "2026-12-03T13:28:26.912Z",
+  "savedAt": 1796305627032,
+  "cachedAt": "2026-12-03T13:47:07.031Z",
   "settings": {
     "brandName": "MS FASHION",
     "logoUrl": "https://imgur.com/Af1qii8.png",
@@ -30,54 +30,54 @@
     "dhakaDeliveryEstimate": "1-2 Days",
     "outsideDhakaDeliveryEstimate": "2-4 Days",
     "defaultCourier": "Steadfast",
-    "steadfastRelayUrl": "",
+    "steadfastRelayUrl": "https://msfashion-freecloudflareworkerrelayforsteadfast.sohel901190.workers.dev",
     "steadfastAutoSend": true,
     "districtCharges": {},
     "paymentMethods": {
-      "cod": {
-        "note": "Pay cash when you receive your parcel.",
-        "enabled": true
-      },
       "bkash": {
+        "note": "Send Money to our bKash Personal/Merchant number and enter Transaction ID.",
         "number": "+8801604703820",
-        "enabled": true,
-        "note": "Send Money to our bKash Personal/Merchant number and enter Transaction ID."
-      },
-      "nagad": {
-        "number": "+8801604703820",
-        "enabled": true,
-        "note": "Send Money via Nagad and enter Transaction ID."
-      },
-      "rocket": {
-        "number": "",
-        "enabled": false,
-        "note": ""
+        "enabled": true
       },
       "bank": {
         "enabled": false,
         "details": "",
         "note": ""
+      },
+      "nagad": {
+        "note": "Send Money via Nagad and enter Transaction ID.",
+        "number": "+8801604703820",
+        "enabled": true
+      },
+      "cod": {
+        "enabled": true,
+        "note": "Pay cash when you receive your parcel."
+      },
+      "rocket": {
+        "note": "",
+        "enabled": false,
+        "number": ""
       }
     },
     "homepageSections": {
-      "announcement": true,
-      "hero": true,
+      "whatsapp": true,
       "categories": true,
+      "specialCollection": true,
+      "discount": true,
+      "socialFeed": true,
+      "random": true,
+      "newsletter": true,
+      "youMayLike": true,
+      "social": true,
+      "bestSellers": true,
+      "trending": true,
+      "hero": true,
+      "announcement": true,
+      "reviews": true,
+      "newArrivals": true,
       "mens": true,
       "womens": true,
-      "newArrivals": true,
-      "bestSellers": true,
-      "specialCollection": true,
-      "featured": true,
-      "trending": true,
-      "discount": true,
-      "random": true,
-      "youMayLike": true,
-      "reviews": true,
-      "socialFeed": true,
-      "newsletter": true,
-      "social": true,
-      "whatsapp": true
+      "featured": true
     },
     "updatedAt": "2026-12-01T20:27:33.962Z"
   },
@@ -139,10 +139,11 @@
       "isTrending": false,
       "isSpecialCollection": false,
       "isFlashSale": false,
+      "youtubeUrl": "https://www.youtube.com/watch?v=7G5ewrJWe40",
       "active": true,
       "published": true,
       "createdAt": "2026-12-02T09:42:33.986Z",
-      "updatedAt": "2026-12-02T09:42:33.986Z"
+      "updatedAt": "2026-12-03T13:43:52.810Z"
     },
     {
       "id": "prod_1796109149306",

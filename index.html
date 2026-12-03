@@ -1608,12 +1608,19 @@
 
     .pdp-multi-row {
       display: flex;
-      align-items: center;
-      gap: 10px;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 8px;
       background: #ffffff;
       border: 1px solid var(--border-hairline);
       border-radius: 6px;
-      padding: 8px;
+      padding: 9px 10px;
+    }
+
+    .pdp-multi-row-top {
+      display: flex;
+      align-items: center;
+      gap: 10px;
     }
 
     .pdp-multi-row img {
@@ -1623,6 +1630,40 @@
       background: #f5f5f5;
       border-radius: 4px;
       flex-shrink: 0;
+    }
+
+    .pdp-multi-row-sizes {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      padding-top: 7px;
+      border-top: 1px dashed var(--border-hairline);
+    }
+
+    .pdp-mini-size-btn {
+      padding: 4px 10px;
+      min-height: 28px;
+      border-radius: 5px;
+      border: 1px solid var(--border-strong);
+      background: #ffffff;
+      color: var(--text-primary);
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .pdp-mini-size-btn.active {
+      background: var(--bg-dark);
+      color: #ffffff;
+      border-color: var(--bg-dark);
+    }
+
+    .pdp-mini-size-btn.add-more {
+      border-style: dashed;
+      border-color: var(--accent);
+      color: var(--accent);
+      background: #fff5f7;
     }
 
     .pdp-video-section {
@@ -5394,6 +5435,7 @@ export default {
       reviews: [],
       catalogLoading: true,
       catalogSource: '',
+      catalogCachedAt: '',
       quotaExceeded: false,
       adminLoadedOnce: false,
       adminLastFetchedAt: 0,
@@ -6161,11 +6203,34 @@ export default {
     // =========================================================================
     const PUBLIC_CATALOG_CACHE_KEY = 'msf_public_catalog_v1';
     const PUBLIC_CATALOG_CACHE_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours browser cache
+    const CATALOG_FRESHNESS_CHECK_KEY = 'msf_catalog_freshness_at_v1';
+    const CATALOG_FRESHNESS_CHECK_TTL_MS = 3 * 60 * 1000; // 1 lightweight settings check per 3 min
 
     function isQuotaExceededError(err) {
       const code = String(err?.code || '').toLowerCase();
       const msg = String(err?.message || err || '').toLowerCase();
       return code.includes('resource-exhausted') || msg.includes('quota exceeded') || msg.includes('resource_exhausted') || msg.includes('429');
+    }
+
+    function parseTimestampToMs(val) {
+      if (!val) return 0;
+      if (typeof val === 'number' && Number.isFinite(val)) return val;
+      if (typeof val === 'string') {
+        const ms = Date.parse(val);
+        return Number.isFinite(ms) ? ms : 0;
+      }
+      if (typeof val.toMillis === 'function') return val.toMillis();
+      if (typeof val.seconds === 'number') return val.seconds * 1000;
+      return 0;
+    }
+
+    function getCatalogPayloadTimestampMs(payload) {
+      if (!payload || typeof payload !== 'object') return 0;
+      return Math.max(
+        parseTimestampToMs(payload.cachedAt),
+        parseTimestampToMs(payload.savedAt),
+        parseTimestampToMs(payload.settings?.updatedAt)
+      );
     }
 
     function readPublicCatalogLocalCache({ allowStale = false } = {}) {
@@ -6184,6 +6249,7 @@ export default {
 
     function buildPublicCatalogSnapshotPayload() {
       const s = { ...structuredClone(state.settings || DEFAULT_SETTINGS) };
+      if (!s.steadfastRelayUrl) s.steadfastRelayUrl = DEFAULT_STEADFAST_RELAY_URL;
       if (s.stockAlertConfig && typeof s.stockAlertConfig === 'object') {
         s.stockAlertConfig = { ...s.stockAlertConfig };
         delete s.stockAlertConfig.alertEmail;
@@ -6211,7 +6277,8 @@ export default {
       const snap = payload || buildPublicCatalogSnapshotPayload();
       if (!Array.isArray(snap.products) || !snap.products.length) return;
       try {
-        localStorage.setItem(PUBLIC_CATALOG_CACHE_KEY, JSON.stringify({ ...snap, savedAt: Date.now() }));
+        const savedPayload = { ...snap, savedAt: Number(snap.savedAt || Date.now()) };
+        localStorage.setItem(PUBLIC_CATALOG_CACHE_KEY, JSON.stringify(savedPayload));
       } catch {
         // Ignore browser storage quota errors cleanly
       }
@@ -6224,6 +6291,7 @@ export default {
         state.settings = {
           ...structuredClone(DEFAULT_SETTINGS),
           ...payload.settings,
+          steadfastRelayUrl: payload.settings.steadfastRelayUrl || DEFAULT_STEADFAST_RELAY_URL,
           paymentMethods: {
             ...DEFAULT_SETTINGS.paymentMethods,
             ...(payload.settings.paymentMethods || {})
@@ -6253,15 +6321,25 @@ export default {
       }
       if (appliedAny) {
         state.catalogSource = sourceLabel;
+        const tsMs = getCatalogPayloadTimestampMs(payload);
+        state.catalogCachedAt = tsMs ? new Date(tsMs).toISOString() : (payload.cachedAt || '');
         renderMobileDrawerCategories();
         renderCompareDock();
       }
       return appliedAny;
     }
 
-    async function syncPublicStorefrontCache({ syncServer = true } = {}) {
+    async function syncPublicStorefrontCache({ syncServer = true, touchSettingsStamp = false } = {}) {
       const payload = buildPublicCatalogSnapshotPayload();
+      state.catalogCachedAt = payload.cachedAt;
       writePublicCatalogLocalCache(payload);
+      if (touchSettingsStamp && !state.quotaExceeded && isFirebaseAdminUser()) {
+        try {
+          await updateDoc(doc(db, 'settings', 'public'), { updatedAt: serverTimestamp() });
+        } catch {
+          // Non-blocking: settings doc may not exist yet or quota may be hit
+        }
+      }
       if (!syncServer) return;
       try {
         const headers = { 'Content-Type': 'application/json' };
@@ -6281,6 +6359,52 @@ export default {
         });
       } catch {
         // Static hosting has no /api server endpoint
+      }
+    }
+
+    async function refreshStaticCatalogIfStaleInBackground(loadedTsMs) {
+      if (state.quotaExceeded) return;
+      try {
+        const lastCheck = Number(localStorage.getItem(CATALOG_FRESHNESS_CHECK_KEY) || 0);
+        if (lastCheck && Date.now() - lastCheck < CATALOG_FRESHNESS_CHECK_TTL_MS) return;
+        localStorage.setItem(CATALOG_FRESHNESS_CHECK_KEY, String(Date.now()));
+      } catch {
+        // Ignore storage errors
+      }
+      try {
+        const snap = await getDoc(doc(db, 'settings', 'public'));
+        if (!snap.exists()) return;
+        const remoteSettings = snap.data();
+        const remoteUpdatedMs = parseTimestampToMs(remoteSettings?.updatedAt);
+        state.settings = {
+          ...structuredClone(DEFAULT_SETTINGS),
+          ...remoteSettings,
+          steadfastRelayUrl: remoteSettings.steadfastRelayUrl || DEFAULT_STEADFAST_RELAY_URL,
+          paymentMethods: {
+            ...DEFAULT_SETTINGS.paymentMethods,
+            ...(remoteSettings.paymentMethods || {})
+          },
+          homepageSections: {
+            ...DEFAULT_SETTINGS.homepageSections,
+            ...(remoteSettings.homepageSections || {})
+          }
+        };
+        applyDynamicBranding();
+        if (remoteUpdatedMs && loadedTsMs && remoteUpdatedMs > loadedTsMs + 2000) {
+          await Promise.allSettled([loadCategories(), loadBanners(), loadProducts(true), loadApprovedReviews()]);
+          if (state.products.length) {
+            state.catalogSource = 'firestore-auto-sync';
+            const freshSnap = buildPublicCatalogSnapshotPayload();
+            state.catalogCachedAt = freshSnap.cachedAt;
+            writePublicCatalogLocalCache(freshSnap);
+            const curHash = window.location.hash || '#home';
+            if (appBootstrapped && !curHash.startsWith('#checkout') && !curHash.startsWith('#admin') && !curHash.startsWith('#track')) {
+              await handleRoute();
+            }
+          }
+        }
+      } catch (err) {
+        if (isQuotaExceededError(err)) state.quotaExceeded = true;
       }
     }
 
@@ -6304,7 +6428,8 @@ export default {
         // Static hosting fallback below
       }
 
-      // 2) Try static ./catalog.json (0 Firestore reads on GitHub Pages / static CDN)
+      // 2) Try static ./catalog.json + fresher localStorage cache (0 Firestore reads on GitHub Pages)
+      let staticData = null;
       try {
         const staticResp = await fetch('./catalog.json', {
           headers: { Accept: 'application/json' },
@@ -6312,19 +6437,31 @@ export default {
         });
         const ct = staticResp.headers.get('content-type') || '';
         if (staticResp.ok && (ct.includes('json') || ct.includes('text/plain'))) {
-          const staticData = await staticResp.json().catch(() => null);
-          if (staticData && applyPublicCatalogPayload(staticData, 'static-catalog-json')) {
-            writePublicCatalogLocalCache(staticData);
-            return true;
-          }
+          staticData = await staticResp.json().catch(() => null);
         }
       } catch {
         // Optional static catalog not present
       }
 
-      // 3) Check browser localStorage cache (0 Firestore reads on repeat visits/refreshes)
       const localCached = readPublicCatalogLocalCache({ allowStale: false });
+      const staticTs = getCatalogPayloadTimestampMs(staticData);
+      const localTs = getCatalogPayloadTimestampMs(localCached);
+
+      if (localCached && (!staticData || localTs > staticTs + 1000)) {
+        if (applyPublicCatalogPayload(localCached, 'browser-cache')) {
+          refreshStaticCatalogIfStaleInBackground(localTs).catch(() => {});
+          return true;
+        }
+      }
+      if (staticData && applyPublicCatalogPayload(staticData, 'static-catalog-json')) {
+        writePublicCatalogLocalCache(staticData);
+        refreshStaticCatalogIfStaleInBackground(staticTs).catch(() => {});
+        return true;
+      }
+
+      // 3) Check browser localStorage cache (0 Firestore reads on repeat visits/refreshes)
       if (localCached && applyPublicCatalogPayload(localCached, 'browser-cache')) {
+        refreshStaticCatalogIfStaleInBackground(localTs).catch(() => {});
         return true;
       }
 
@@ -8433,15 +8570,18 @@ export default {
         return state.lang === 'bn' ? `ছবি #${idx + 1}` : `Photo #${idx + 1}`;
       };
 
+      const sizesList = Array.isArray(prod.sizes) ? prod.sizes.map((s) => String(s || '').trim()).filter(Boolean) : [];
+
       if (activePdpState.productId !== prod.id) {
         const singleColor = colorsList.length === 1 ? colorsList[0] : '';
+        const singleSize = sizesList.length === 1 ? sizesList[0] : '';
         const initImgIdx = singleColor ? resolveColorImgIndex(singleColor, 0) : 0;
         activePdpState = {
           productId: prod.id,
-          size: Array.isArray(prod.sizes) && prod.sizes.length === 1 ? prod.sizes[0] : '',
+          size: singleSize,
           color: singleColor,
           selectedColors: singleColor
-            ? [{ key: singleColor, color: singleColor, imgIdx: initImgIdx, imgUrl: imgs[initImgIdx]?.url || imgs[0].url, qty: 1 }]
+            ? [{ key: singleColor, color: singleColor, size: singleSize, customSize: false, imgIdx: initImgIdx, imgUrl: imgs[initImgIdx]?.url || imgs[0].url, qty: 1 }]
             : [],
           qty: 1,
           imgIdx: initImgIdx
@@ -8495,7 +8635,8 @@ export default {
       const selectedColors = activePdpState.selectedColors;
       const totalSelectedMultiQty = selectedColors.reduce((s, item) => s + Math.max(1, Number(item.qty || 1)), 0);
       const totalSelectedMultiAmount = selectedColors.reduce((s, item) => {
-        const vInfo = resolveVariantForChoice(activePdpState.size, item.color);
+        const rowSize = item.size || activePdpState.size || '';
+        const vInfo = resolveVariantForChoice(rowSize, item.color);
         return s + (vInfo.unitPrice * Math.max(1, Number(item.qty || 1)));
       }, 0);
       const currentPhotoLabel = resolvePhotoColorLabel(activePdpState.imgIdx);
@@ -8589,11 +8730,18 @@ export default {
                 ${maxStock > 0 ? `${t('in_stock')} (${maxStock})` : t('out_of_stock')}
               </div>
 
-              ${Array.isArray(prod.sizes) && prod.sizes.length ? `
+              ${sizesList.length ? `
                 <div>
-                  <div style="font-size:13px;font-weight:600;margin-bottom:6px;">${t('select_size')} *</div>
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+                    <div style="font-size:13px;font-weight:600;">${t('select_size')} *</div>
+                    ${sizesList.length > 1 ? `
+                      <button type="button" id="pdp-add-multi-size-btn" class="pdp-mini-size-btn add-more" style="font-size:11px;padding:3px 9px;">
+                        ${state.lang === 'bn' ? '+ একাধিক ভিন্ন সাইজ নিন' : '+ Add Multiple Sizes'}
+                      </button>
+                    ` : ''}
+                  </div>
                   <div class="variant-options">
-                    ${prod.sizes.map((s) => `<button type="button" class="variant-btn ${activePdpState.size === s ? 'active' : ''}" data-pdp-size="${esc(s)}">${esc(s)}</button>`).join('')}
+                    ${sizesList.map((s) => `<button type="button" class="variant-btn ${activePdpState.size === s ? 'active' : ''}" data-pdp-size="${esc(s)}">${esc(s)}</button>`).join('')}
                   </div>
                 </div>
               ` : ''}
@@ -8603,17 +8751,17 @@ export default {
                   <div style="font-size:13px;font-weight:600;margin-bottom:6px;">
                     ${t('select_color')} *
                     <span style="font-weight:400;color:var(--text-muted);font-size:12px;">
-                      (${state.lang === 'bn' ? 'একাধিক কালারে ক্লিক করে একসাথে অর্ডার করা যাবে' : 'Tap multiple colors to order together'})
+                      (${state.lang === 'bn' ? 'একাধিক কালারে ক্লিক করে আলাদা সাইজ ও পরিমাণ দিতে পারবেন' : 'Tap multiple colors & set separate sizes'})
                     </span>
                   </div>
                   <div class="variant-options">
                     ${colorsList.map((c, idx) => {
-                      const picked = selectedColors.find((it) => it.key === c);
+                      const pickedQty = selectedColors.filter((it) => it.key === c).reduce((s, it) => s + Number(it.qty || 1), 0);
                       const swatch = resolveColorSwatch(c);
                       return `
-                        <button type="button" class="variant-btn ${picked ? 'active' : ''}" data-pdp-color="${esc(c)}" data-pdp-color-idx="${idx}">
+                        <button type="button" class="variant-btn ${pickedQty > 0 ? 'active' : ''}" data-pdp-color="${esc(c)}" data-pdp-color-idx="${idx}">
                           ${swatch ? `<span style="width:12px;height:12px;border-radius:999px;background:${swatch};border:1px solid rgba(0,0,0,0.22);display:inline-block;"></span>` : ''}
-                          <span>${esc(c)}${picked ? ` ✓ (${picked.qty})` : ''}</span>
+                          <span>${esc(c)}${pickedQty > 0 ? ` ✓ (${pickedQty})` : ''}</span>
                         </button>
                       `;
                     }).join('')}
@@ -8624,25 +8772,45 @@ export default {
               ${selectedColors.length > 0 ? `
                 <div id="pdp-multi-selection-box" class="pdp-multi-box">
                   <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-                    <strong style="font-size:13px;">${state.lang === 'bn' ? `নির্বাচিত কালার ও পরিমাণ (${selectedColors.length} ধরন, মোট ${totalSelectedMultiQty} পিস)` : `Selected Colors (${totalSelectedMultiQty} pc)`}</strong>
+                    <strong style="font-size:13px;">${state.lang === 'bn' ? `নির্বাচিত আইটেম (${selectedColors.length} ধরন, মোট ${totalSelectedMultiQty} পিস)` : `Selected Items (${totalSelectedMultiQty} pc)`}</strong>
                     <span style="font-size:13px;font-weight:700;color:var(--text-primary);">${formatPrice(totalSelectedMultiAmount)}</span>
                   </div>
                   ${selectedColors.map((item, sIdx) => {
-                    const vInfo = resolveVariantForChoice(activePdpState.size, item.color);
+                    const rowSize = item.size || activePdpState.size || '';
+                    const vInfo = resolveVariantForChoice(rowSize, item.color);
                     const lineTotal = vInfo.unitPrice * Math.max(1, Number(item.qty || 1));
                     return `
                       <div class="pdp-multi-row">
-                        <img src="${esc(item.imgUrl || activeImg.url)}" alt="${esc(item.color)}" />
-                        <div style="flex:1;min-width:0;">
-                          <div style="font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(item.color)}</div>
-                          <div style="font-size:11.5px;color:var(--text-muted);">${formatPrice(vInfo.unitPrice)} × ${item.qty} = <strong>${formatPrice(lineTotal)}</strong></div>
+                        <div class="pdp-multi-row-top">
+                          <img src="${esc(item.imgUrl || activeImg.url)}" alt="${esc(item.color)}" />
+                          <div style="flex:1;min-width:0;">
+                            <div style="font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                              ${esc(item.color)}${rowSize ? ` · <span style="color:var(--accent);">${esc(rowSize)}</span>` : ''}
+                            </div>
+                            <div style="font-size:11.5px;color:var(--text-muted);">${formatPrice(vInfo.unitPrice)} × ${item.qty} = <strong>${formatPrice(lineTotal)}</strong></div>
+                          </div>
+                          <div class="qty-stepper" style="height:32px;">
+                            <button type="button" style="width:30px;height:32px;font-size:14px;" data-multi-qty-dec="${sIdx}">-</button>
+                            <span style="min-width:28px;font-size:13px;">${item.qty}</span>
+                            <button type="button" style="width:30px;height:32px;font-size:14px;" data-multi-qty-inc="${sIdx}">+</button>
+                          </div>
+                          <button type="button" class="btn btn-outline btn-sm" style="padding:4px 8px;color:var(--danger);min-height:32px;" data-multi-remove="${sIdx}" aria-label="Remove">×</button>
                         </div>
-                        <div class="qty-stepper" style="height:32px;">
-                          <button type="button" style="width:30px;height:32px;font-size:14px;" data-multi-qty-dec="${sIdx}">-</button>
-                          <span style="min-width:28px;font-size:13px;">${item.qty}</span>
-                          <button type="button" style="width:30px;height:32px;font-size:14px;" data-multi-qty-inc="${sIdx}">+</button>
-                        </div>
-                        <button type="button" class="btn btn-outline btn-sm" style="padding:4px 8px;color:var(--danger);min-height:32px;" data-multi-remove="${sIdx}" aria-label="Remove">×</button>
+                        ${sizesList.length ? `
+                          <div class="pdp-multi-row-sizes">
+                            <span style="font-size:11.5px;font-weight:600;color:${rowSize ? 'var(--text-secondary)' : 'var(--danger)'};">
+                              ${state.lang === 'bn' ? (rowSize ? 'সাইজ:' : 'সাইজ বাছুন *:') : (rowSize ? 'Size:' : 'Pick Size *:')}
+                            </span>
+                            ${sizesList.map((sz) => `
+                              <button type="button" class="pdp-mini-size-btn ${rowSize === sz ? 'active' : ''}" data-multi-row-size="${sIdx}" data-multi-size-val="${esc(sz)}">${esc(sz)}</button>
+                            `).join('')}
+                            ${sizesList.length > 1 ? `
+                              <button type="button" class="pdp-mini-size-btn add-more" data-multi-add-size="${sIdx}" title="${state.lang === 'bn' ? 'একই কালারের আরেকটি সাইজ যোগ করুন' : 'Add another size of this color'}">
+                                ${state.lang === 'bn' ? '+ আরেকটি সাইজ' : '+ Another Size'}
+                              </button>
+                            ` : ''}
+                          </div>
+                        ` : ''}
                       </div>
                     `;
                   }).join('')}
@@ -8910,9 +9078,9 @@ export default {
 
       const togglePhotoOrColorSelection = (label, imgIdx) => {
         const safeIdx = Math.max(0, Math.min(imgs.length - 1, Number(imgIdx) || 0));
-        const existingIdx = activePdpState.selectedColors.findIndex((it) => it.key === label || (imgs.length > 1 && !colorsList.length && it.imgIdx === safeIdx));
-        if (existingIdx >= 0) {
-          activePdpState.selectedColors.splice(existingIdx, 1);
+        const hasAnyMatching = activePdpState.selectedColors.some((it) => it.key === label || (imgs.length > 1 && !colorsList.length && it.imgIdx === safeIdx));
+        if (hasAnyMatching) {
+          activePdpState.selectedColors = activePdpState.selectedColors.filter((it) => !(it.key === label || (imgs.length > 1 && !colorsList.length && it.imgIdx === safeIdx)));
           activePdpState.color = activePdpState.selectedColors[activePdpState.selectedColors.length - 1]?.color || '';
         } else {
           const curTotal = activePdpState.selectedColors.reduce((s, it) => s + Number(it.qty || 1), 0);
@@ -8923,6 +9091,8 @@ export default {
           activePdpState.selectedColors.push({
             key: label,
             color: label,
+            size: activePdpState.size || (sizesList.length === 1 ? sizesList[0] : ''),
+            customSize: false,
             imgIdx: safeIdx,
             imgUrl: imgs[safeIdx]?.url || imgs[0].url,
             qty: 1
@@ -8930,6 +9100,30 @@ export default {
           activePdpState.color = label;
         }
         activePdpState.imgIdx = safeIdx;
+        renderPDP(prod.id);
+      };
+
+      const addAnotherSizeRow = (templateItem) => {
+        const curTotal = activePdpState.selectedColors.reduce((s, it) => s + Number(it.qty || 1), 0);
+        if (maxStock > 0 && curTotal >= maxStock) {
+          showToast(state.lang === 'bn' ? `সর্বোচ্চ ${maxStock} পিস স্টক আছে` : `Maximum available stock is ${maxStock}`, 'error');
+          return;
+        }
+        const usedForKey = new Set(
+          activePdpState.selectedColors
+            .filter((it) => it.key === templateItem.key)
+            .map((it) => it.size || activePdpState.size || '')
+        );
+        const nextUnusedSize = sizesList.find((s) => !usedForKey.has(s)) || sizesList[0] || '';
+        activePdpState.selectedColors.push({
+          key: templateItem.key,
+          color: templateItem.color,
+          size: nextUnusedSize,
+          customSize: true,
+          imgIdx: templateItem.imgIdx,
+          imgUrl: templateItem.imgUrl,
+          qty: 1
+        });
         renderPDP(prod.id);
       };
 
@@ -8972,10 +9166,77 @@ export default {
         const label = resolvePhotoColorLabel(idxNow);
         togglePhotoOrColorSelection(label, idxNow);
       });
+      document.getElementById('pdp-add-multi-size-btn')?.addEventListener('click', () => {
+        const idxNow = Math.max(0, Math.min(imgs.length - 1, Number(activePdpState.imgIdx) || 0));
+        const activeColor = activePdpState.selectedColors[activePdpState.selectedColors.length - 1]?.color
+          || activePdpState.color
+          || colorsList[0]
+          || resolvePhotoColorLabel(idxNow);
+        const mappedIdx = colorsList.length ? resolveColorImgIndex(activeColor, idxNow) : idxNow;
+        if (!activePdpState.selectedColors.length) {
+          const firstSize = activePdpState.size || sizesList[0] || '';
+          const secondSize = sizesList.find((s) => s !== firstSize) || firstSize;
+          activePdpState.selectedColors.push({
+            key: activeColor,
+            color: activeColor,
+            size: firstSize,
+            customSize: Boolean(firstSize),
+            imgIdx: mappedIdx,
+            imgUrl: imgs[mappedIdx]?.url || imgs[0].url,
+            qty: 1
+          });
+          if (secondSize !== firstSize || maxStock > 1) {
+            activePdpState.selectedColors.push({
+              key: activeColor,
+              color: activeColor,
+              size: secondSize,
+              customSize: true,
+              imgIdx: mappedIdx,
+              imgUrl: imgs[mappedIdx]?.url || imgs[0].url,
+              qty: 1
+            });
+          }
+          activePdpState.color = activeColor;
+          renderPDP(prod.id);
+          return;
+        }
+        const lastItem = activePdpState.selectedColors[activePdpState.selectedColors.length - 1];
+        addAnotherSizeRow(lastItem);
+      });
       host.querySelectorAll('[data-pdp-size]').forEach((btn) => {
         btn.addEventListener('click', () => {
-          activePdpState.size = btn.getAttribute('data-pdp-size');
+          const pickedSize = btn.getAttribute('data-pdp-size');
+          activePdpState.size = pickedSize;
+          if (activePdpState.selectedColors.length === 1) {
+            activePdpState.selectedColors[0].size = pickedSize;
+          } else if (activePdpState.selectedColors.length > 1) {
+            activePdpState.selectedColors.forEach((it) => {
+              if (!it.customSize || !it.size) {
+                it.size = pickedSize;
+              }
+            });
+          }
           renderPDP(prod.id);
+        });
+      });
+      host.querySelectorAll('[data-multi-row-size]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const sIdx = Number(btn.getAttribute('data-multi-row-size'));
+          const szVal = btn.getAttribute('data-multi-size-val') || '';
+          const item = activePdpState.selectedColors[sIdx];
+          if (!item) return;
+          item.size = szVal;
+          item.customSize = true;
+          if (!activePdpState.size) activePdpState.size = szVal;
+          renderPDP(prod.id);
+        });
+      });
+      host.querySelectorAll('[data-multi-add-size]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const sIdx = Number(btn.getAttribute('data-multi-add-size'));
+          const item = activePdpState.selectedColors[sIdx];
+          if (!item) return;
+          addAnotherSizeRow(item);
         });
       });
       host.querySelectorAll('[data-pdp-color]').forEach((btn) => {
@@ -9039,13 +9300,28 @@ export default {
       });
 
       const validateVariant = () => {
-        if (Array.isArray(prod.sizes) && prod.sizes.length && !activePdpState.size) {
-          showToast(t('select_size'), 'error');
-          return false;
-        }
-        if (colorsList.length && !activePdpState.selectedColors.length && !activePdpState.color) {
-          showToast(t('select_color'), 'error');
-          return false;
+        if (activePdpState.selectedColors.length) {
+          if (sizesList.length) {
+            const missingSize = activePdpState.selectedColors.some((it) => !(it.size || activePdpState.size));
+            if (missingSize) {
+              showToast(
+                state.lang === 'bn'
+                  ? 'প্রতিটি নির্বাচিত কালার/আইটেমের জন্য আলাদা সাইজ নির্বাচন করুন'
+                  : 'Please select a size for each selected color/item',
+                'error'
+              );
+              return false;
+            }
+          }
+        } else {
+          if (sizesList.length && !activePdpState.size) {
+            showToast(t('select_size'), 'error');
+            return false;
+          }
+          if (colorsList.length && !activePdpState.color) {
+            showToast(t('select_color'), 'error');
+            return false;
+          }
         }
         const totalDesiredQty = activePdpState.selectedColors.length
           ? activePdpState.selectedColors.reduce((s, it) => s + Number(it.qty || 1), 0)
@@ -9061,14 +9337,15 @@ export default {
         if (activePdpState.selectedColors.length) {
           const list = activePdpState.selectedColors;
           list.forEach((item) => {
-            const vInfo = resolveVariantForChoice(activePdpState.size, item.color);
-            addToCart(prod, activePdpState.size, item.color, item.qty, vInfo.unitPrice, vInfo.sku, item.imgUrl, { silent: true });
+            const rowSize = item.size || activePdpState.size || '';
+            const vInfo = resolveVariantForChoice(rowSize, item.color);
+            addToCart(prod, rowSize, item.color, item.qty, vInfo.unitPrice, vInfo.sku, item.imgUrl, { silent: true });
           });
           const countUnits = list.reduce((s, it) => s + Number(it.qty || 1), 0);
           showToast(
             state.lang === 'bn'
-              ? `${list.length}টি কালার (মোট ${countUnits} পিস) কার্টে যোগ হয়েছে!`
-              : `Added ${list.length} color(s) (${countUnits} pc) to cart!`,
+              ? `${list.length}টি ধরন (মোট ${countUnits} পিস) কার্টে যোগ হয়েছে!`
+              : `Added ${list.length} variant(s) (${countUnits} pc) to cart!`,
             'success'
           );
         } else {
@@ -12941,7 +13218,7 @@ export default {
             editorProductImages = [];
             await loadAdminCollections({ force: true });
             await loadProducts(true);
-            await syncPublicStorefrontCache();
+            await syncPublicStorefrontCache({ touchSettingsStamp: true });
             await evaluateStockAlerts([productDoc], { onlyProductIds: [pid], forceNotify: Number(productDoc.stock || 0) < getEffectiveStockThreshold(productDoc) });
             state.adminTab = 'products';
             renderAdminTab('products');
@@ -13000,7 +13277,7 @@ export default {
             showToast('16 categories seeded!', 'success');
             await loadAdminCollections({ force: true });
             await loadCategories();
-            await syncPublicStorefrontCache();
+            await syncPublicStorefrontCache({ touchSettingsStamp: true });
             renderAdminTab('categories');
           } catch (err) {
             showToast(formatFirebaseAdminError(err), 'error');
@@ -13622,7 +13899,7 @@ export default {
             showToast('Banner saved!', 'success');
             await loadAdminCollections({ force: true });
             await loadBanners();
-            await syncPublicStorefrontCache();
+            await syncPublicStorefrontCache({ touchSettingsStamp: true });
             renderAdminTab('banners');
           } catch (err) { showToast(formatFirebaseAdminError(err), 'error'); }
         });
@@ -15107,7 +15384,7 @@ export default {
           showToast('Category saved!', 'success');
           await loadAdminCollections({ force: true });
           await loadCategories();
-          await syncPublicStorefrontCache();
+          await syncPublicStorefrontCache({ touchSettingsStamp: true });
           renderAdminTab('categories');
         } catch (err) { showToast(formatFirebaseAdminError(err), 'error'); }
       });
@@ -15865,7 +16142,9 @@ export default {
           };
           await setDoc(doc(db, 'products', newId), dupPayload);
           showToast('Product duplicated', 'success');
-          await loadAdminCollections();
+          await loadAdminCollections({ force: true });
+          await loadProducts(true);
+          await syncPublicStorefrontCache({ touchSettingsStamp: true });
           renderAdminTab('products');
         } catch (err) { showToast(formatFirebaseAdminError(err), 'error'); }
         return;
@@ -15887,7 +16166,7 @@ export default {
           showToast('Product deleted', 'success');
           await loadAdminCollections({ force: true });
           await loadProducts(true);
-          await syncPublicStorefrontCache();
+          await syncPublicStorefrontCache({ touchSettingsStamp: true });
           renderAdminTab('products');
         } catch (err) { showToast(formatFirebaseAdminError(err), 'error'); }
         return;
@@ -15904,7 +16183,7 @@ export default {
           showToast('Category deleted');
           await loadAdminCollections({ force: true });
           await loadCategories();
-          await syncPublicStorefrontCache();
+          await syncPublicStorefrontCache({ touchSettingsStamp: true });
           renderAdminTab('categories');
         } catch (err) { showToast(formatFirebaseAdminError(err), 'error'); }
         return;
@@ -15954,7 +16233,9 @@ export default {
           }
 
           showToast('Inventory updated', 'success');
-          await loadAdminCollections();
+          await loadAdminCollections({ force: true });
+          await loadProducts(true);
+          await syncPublicStorefrontCache({ touchSettingsStamp: true });
           const effThr = getEffectiveStockThreshold(updatedProd);
           if (Number(updatedProd.stock || 0) < effThr) {
             await evaluateStockAlerts([updatedProd], { onlyProductIds: [pid], forceNotify: true });
@@ -15984,7 +16265,9 @@ export default {
           });
           await batch.commit();
           showToast(`Restocked ${prod.sku} (+10)`, 'success');
-          await loadAdminCollections();
+          await loadAdminCollections({ force: true });
+          await loadProducts(true);
+          await syncPublicStorefrontCache({ touchSettingsStamp: true });
           updateAdminStockAlertIndicators();
           renderAdminTab('inventory');
         } catch (err) { showToast(formatFirebaseAdminError(err), 'error'); }
@@ -16023,7 +16306,7 @@ export default {
           await updateDoc(doc(db, 'reviews', rid), { status, updatedAt: serverTimestamp() });
           showToast(`Review ${status}`);
           await Promise.all([loadAdminCollections({ force: true }), loadApprovedReviews()]);
-          await syncPublicStorefrontCache();
+          await syncPublicStorefrontCache({ touchSettingsStamp: true });
           renderAdminTab('reviews');
         } catch (err) { showToast(formatFirebaseAdminError(err), 'error'); }
         return;
@@ -16036,7 +16319,7 @@ export default {
           await deleteDoc(doc(db, 'reviews', revDel.getAttribute('data-rev-del')));
           showToast('Review deleted');
           await Promise.all([loadAdminCollections({ force: true }), loadApprovedReviews()]);
-          await syncPublicStorefrontCache();
+          await syncPublicStorefrontCache({ touchSettingsStamp: true });
           renderAdminTab('reviews');
         } catch (err) { showToast(formatFirebaseAdminError(err), 'error'); }
         return;
@@ -16050,7 +16333,7 @@ export default {
           showToast('Banner deleted');
           await loadAdminCollections({ force: true });
           await loadBanners();
-          await syncPublicStorefrontCache();
+          await syncPublicStorefrontCache({ touchSettingsStamp: true });
           renderAdminTab('banners');
         } catch (err) { showToast(formatFirebaseAdminError(err), 'error'); }
         return;
