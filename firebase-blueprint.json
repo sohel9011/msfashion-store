@@ -110,6 +110,7 @@
         "isTrending": { "type": "boolean" },
         "isSpecialCollection": { "type": "boolean" },
         "isFlashSale": { "type": "boolean" },
+        "youtubeUrl": { "type": "string", "maxLength": 300 },
         "active": { "type": "boolean" },
         "published": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },

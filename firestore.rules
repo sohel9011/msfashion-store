@@ -121,7 +121,7 @@ service cloud.firestore {
           'brand', 'tags', 'keywords', 'regularPrice', 'salePrice', 'wholesalePrice',
           'discountPercent', 'images', 'sizes', 'colors', 'variants', 'stock', 'soldCount',
           'ratingAvg', 'reviewCount', 'isFeatured', 'isBestSeller', 'isNewArrival',
-          'isTrending', 'isSpecialCollection', 'isFlashSale', 'active', 'published',
+          'isTrending', 'isSpecialCollection', 'isFlashSale', 'youtubeUrl', 'active', 'published',
           'createdAt', 'updatedAt'
         ]) &&
         data.id == productId &&
@@ -156,6 +156,7 @@ service cloud.firestore {
         (!('isTrending' in data) || data.isTrending is bool) &&
         (!('isSpecialCollection' in data) || data.isSpecialCollection is bool) &&
         (!('isFlashSale' in data) || data.isFlashSale is bool) &&
+        (!('youtubeUrl' in data) || isOptionalString(data.youtubeUrl, 300)) &&
         data.active is bool &&
         data.published is bool &&
         data.createdAt is timestamp &&

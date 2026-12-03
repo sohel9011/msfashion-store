@@ -1508,13 +1508,22 @@
 
     .pdp-thumbs {
       display: flex;
-      gap: 8px;
+      gap: 10px;
       overflow-x: auto;
-      padding-bottom: 4px;
+      padding-bottom: 6px;
+    }
+
+    .pdp-thumb-card {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+      width: 68px;
     }
 
     .pdp-thumb {
-      width: 64px;
+      width: 68px;
       aspect-ratio: 39 / 43;
       flex-shrink: 0;
       border: 2px solid transparent;
@@ -1528,10 +1537,36 @@
       border-color: var(--text-primary);
     }
 
+    .pdp-thumb.picked {
+      box-shadow: 0 0 0 2px #15803d;
+    }
+
     .pdp-thumb img {
       width: 100%;
       height: 100%;
       object-fit: contain;
+    }
+
+    .pdp-thumb-pick {
+      width: 100%;
+      min-height: 24px;
+      padding: 2px 4px;
+      border: 1px solid var(--border-strong);
+      border-radius: 4px;
+      background: #ffffff;
+      color: var(--text-primary);
+      font-size: 10.5px;
+      font-weight: 700;
+      line-height: 1.2;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .pdp-thumb-pick.active {
+      background: #15803d;
+      border-color: #15803d;
+      color: #ffffff;
     }
 
     .variant-options {
@@ -1550,12 +1585,69 @@
       color: var(--text-primary);
       font-size: 13px;
       font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
     }
 
     .variant-btn.active {
       background: var(--bg-dark);
       color: #ffffff;
       border-color: var(--bg-dark);
+    }
+
+    .pdp-multi-box {
+      border: 1px solid var(--border-hairline);
+      border-radius: 8px;
+      background: var(--bg-surface);
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .pdp-multi-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      background: #ffffff;
+      border: 1px solid var(--border-hairline);
+      border-radius: 6px;
+      padding: 8px;
+    }
+
+    .pdp-multi-row img {
+      width: 40px;
+      height: 44px;
+      object-fit: contain;
+      background: #f5f5f5;
+      border-radius: 4px;
+      flex-shrink: 0;
+    }
+
+    .pdp-video-section {
+      margin-top: 32px;
+      padding-top: 24px;
+      border-top: 1px solid var(--border-hairline);
+    }
+
+    .pdp-video-frame {
+      position: relative;
+      width: 100%;
+      max-width: 820px;
+      aspect-ratio: 16 / 9;
+      background: #111111;
+      border-radius: 10px;
+      overflow: hidden;
+      border: 1px solid var(--border-hairline);
+    }
+
+    .pdp-video-frame iframe {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      border: 0;
     }
 
     .qty-stepper {
@@ -7871,7 +7963,46 @@ export default {
     // =========================================================================
     // 11. PRODUCT DETAILS PAGE (39:43 GALLERY, FULLSCREEN LIGHTBOX, VARIANTS)
     // =========================================================================
-    let activePdpState = { productId: null, size: '', color: '', qty: 1, imgIdx: 0 };
+    let activePdpState = { productId: null, size: '', color: '', selectedColors: [], qty: 1, imgIdx: 0 };
+
+    function parseYouTubeVideoId(rawUrl) {
+      const s = String(rawUrl || '').trim();
+      if (!s) return '';
+      try {
+        const u = new URL(s);
+        const host = u.hostname.replace(/^www\./i, '').toLowerCase();
+        if (host === 'youtu.be') {
+          const id = u.pathname.split('/').filter(Boolean)[0] || '';
+          return /^[a-zA-Z0-9_-]{11}$/.test(id) ? id : '';
+        }
+        if (host === 'youtube.com' || host === 'm.youtube.com' || host === 'music.youtube.com' || host === 'youtube-nocookie.com') {
+          const v = u.searchParams.get('v') || '';
+          if (/^[a-zA-Z0-9_-]{11}$/.test(v)) return v;
+          const parts = u.pathname.split('/').filter(Boolean);
+          if (parts.length >= 2 && ['embed', 'shorts', 'live', 'v'].includes(parts[0])) {
+            const id = parts[1];
+            return /^[a-zA-Z0-9_-]{11}$/.test(id) ? id : '';
+          }
+        }
+      } catch {
+        return '';
+      }
+      return '';
+    }
+
+    function normalizeYouTubeUrl(rawUrl) {
+      const s = String(rawUrl || '').trim().slice(0, 300);
+      if (!s) return '';
+      const vid = parseYouTubeVideoId(s);
+      if (vid) return `https://www.youtube.com/watch?v=${vid}`;
+      try {
+        const u = new URL(s);
+        if (u.protocol === 'https:' || u.protocol === 'http:') return s;
+      } catch {
+        return '';
+      }
+      return '';
+    }
 
     const pdpLightboxState = {
       isOpen: false,
@@ -8284,15 +8415,39 @@ export default {
       state.recentlyViewed = [prod.id, ...state.recentlyViewed.filter((id) => id !== prod.id)].slice(0, 12);
       localStorage.setItem('msf_recent', JSON.stringify(state.recentlyViewed));
 
+      const imgs = Array.isArray(prod.images) && prod.images.length ? prod.images : [{ url: OFFICIAL_LOGO }];
+      const colorsList = Array.isArray(prod.colors) ? prod.colors.filter(Boolean) : [];
+      const resolveColorImgIndex = (colorLabel, fallbackIdx = -1) => {
+        const lower = String(colorLabel || '').trim().toLowerCase();
+        if (lower) {
+          const taggedIdx = imgs.findIndex((im) => String(im?.color || '').trim().toLowerCase() === lower);
+          if (taggedIdx >= 0) return taggedIdx;
+        }
+        if (fallbackIdx >= 0 && fallbackIdx < imgs.length) return fallbackIdx;
+        return 0;
+      };
+      const resolvePhotoColorLabel = (idx) => {
+        const tagged = String(imgs[idx]?.color || '').trim();
+        if (tagged) return tagged;
+        if (colorsList.length && idx < colorsList.length) return colorsList[idx];
+        return state.lang === 'bn' ? `ছবি #${idx + 1}` : `Photo #${idx + 1}`;
+      };
+
       if (activePdpState.productId !== prod.id) {
+        const singleColor = colorsList.length === 1 ? colorsList[0] : '';
+        const initImgIdx = singleColor ? resolveColorImgIndex(singleColor, 0) : 0;
         activePdpState = {
           productId: prod.id,
           size: Array.isArray(prod.sizes) && prod.sizes.length === 1 ? prod.sizes[0] : '',
-          color: Array.isArray(prod.colors) && prod.colors.length === 1 ? prod.colors[0] : '',
+          color: singleColor,
+          selectedColors: singleColor
+            ? [{ key: singleColor, color: singleColor, imgIdx: initImgIdx, imgUrl: imgs[initImgIdx]?.url || imgs[0].url, qty: 1 }]
+            : [],
           qty: 1,
-          imgIdx: 0
+          imgIdx: initImgIdx
         };
       }
+      if (!Array.isArray(activePdpState.selectedColors)) activePdpState.selectedColors = [];
       if (window.__msfLastPixelViewPid !== prod.id) {
         window.__msfLastPixelViewPid = prod.id;
         trackMetaPixel('ViewContent', {
@@ -8304,7 +8459,6 @@ export default {
         });
       }
 
-      const imgs = Array.isArray(prod.images) && prod.images.length ? prod.images : [{ url: OFFICIAL_LOGO }];
       const activeImg = imgs[activePdpState.imgIdx] || imgs[0];
       const title = state.lang === 'bn' ? (prod.nameBn || prod.name) : prod.name;
       const desc = state.lang === 'bn' ? (prod.fullDescriptionBn || prod.fullDescription || prod.shortDescription || '') : (prod.fullDescription || prod.shortDescription || '');
@@ -8314,17 +8468,38 @@ export default {
       let maxStock = Number(prod.stock || 0);
       let variantSku = prod.sku;
 
-      if (Array.isArray(prod.variants) && prod.variants.length) {
-        const matched = prod.variants.find((v) =>
-          (!activePdpState.size || v.size === activePdpState.size) &&
-          (!activePdpState.color || v.color === activePdpState.color)
-        );
-        if (matched) {
-          if (Number(matched.price) > 0) unitPrice = Number(matched.price);
-          if (matched.stock !== undefined) maxStock = Number(matched.stock);
-          if (matched.sku) variantSku = matched.sku;
+      const resolveVariantForChoice = (sizeVal, colorVal) => {
+        let vPrice = sale > 0 && sale < reg ? sale : reg;
+        let vStock = Number(prod.stock || 0);
+        let vSku = prod.sku;
+        if (Array.isArray(prod.variants) && prod.variants.length) {
+          const matched = prod.variants.find((v) =>
+            (!sizeVal || v.size === sizeVal) &&
+            (!colorVal || v.color === colorVal)
+          );
+          if (matched) {
+            if (Number(matched.price) > 0) vPrice = Number(matched.price);
+            if (matched.stock !== undefined) vStock = Number(matched.stock);
+            if (matched.sku) vSku = matched.sku;
+          }
         }
-      }
+        return { unitPrice: vPrice, maxStock: vStock, sku: vSku };
+      };
+
+      const activeVar = resolveVariantForChoice(activePdpState.size, activePdpState.color || activePdpState.selectedColors[0]?.color || '');
+      unitPrice = activeVar.unitPrice;
+      maxStock = activeVar.maxStock;
+      variantSku = activeVar.sku;
+
+      const youtubeVideoId = parseYouTubeVideoId(prod.youtubeUrl || '');
+      const selectedColors = activePdpState.selectedColors;
+      const totalSelectedMultiQty = selectedColors.reduce((s, item) => s + Math.max(1, Number(item.qty || 1)), 0);
+      const totalSelectedMultiAmount = selectedColors.reduce((s, item) => {
+        const vInfo = resolveVariantForChoice(activePdpState.size, item.color);
+        return s + (vInfo.unitPrice * Math.max(1, Number(item.qty || 1)));
+      }, 0);
+      const currentPhotoLabel = resolvePhotoColorLabel(activePdpState.imgIdx);
+      const isCurrentPhotoPicked = selectedColors.some((it) => it.key === currentPhotoLabel || it.imgIdx === activePdpState.imgIdx);
 
       let prodReviews = [];
       try {
@@ -8371,11 +8546,30 @@ export default {
               </div>
               ${imgs.length > 1 ? `
                 <div class="pdp-thumbs">
-                  ${imgs.map((im, i) => `
-                    <button type="button" class="pdp-thumb ${i === activePdpState.imgIdx ? 'active' : ''}" data-pdp-thumb="${i}" aria-label="${esc(title)} ${i + 1}">
-                      <img src="${esc(im.url)}" alt="${esc(title)} ${i + 1}" referrerpolicy="no-referrer" />
-                    </button>
-                  `).join('')}
+                  ${imgs.map((im, i) => {
+                    const pLabel = resolvePhotoColorLabel(i);
+                    const pickedItem = selectedColors.find((it) => it.key === pLabel || it.imgIdx === i);
+                    return `
+                      <div class="pdp-thumb-card">
+                        <button type="button" class="pdp-thumb ${i === activePdpState.imgIdx ? 'active' : ''} ${pickedItem ? 'picked' : ''}" data-pdp-thumb="${i}" aria-label="${esc(title)} ${i + 1}">
+                          <img src="${esc(im.url)}" alt="${esc(title)} ${i + 1}" referrerpolicy="no-referrer" />
+                        </button>
+                        <button type="button" class="pdp-thumb-pick ${pickedItem ? 'active' : ''}" data-pdp-pick-photo="${i}" title="${esc(pLabel)}">
+                          ${pickedItem ? `✓ ${pickedItem.qty}টি` : (state.lang === 'bn' ? '+ নিন' : '+ Pick')}
+                        </button>
+                      </div>
+                    `;
+                  }).join('')}
+                </div>
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px;">
+                  <span style="font-size:11.5px;color:var(--text-muted);">
+                    ${state.lang === 'bn' ? 'ছবির নিচে "+ নিন" ক্লিক করে একাধিক কালার একসাথে নিতে পারবেন' : 'Tap "+ Pick" under photos to order multiple colors together'}
+                  </span>
+                  <button type="button" id="pdp-add-current-photo-sel" class="btn btn-outline btn-sm" style="font-size:11.5px;padding:4px 10px;">
+                    ${isCurrentPhotoPicked
+                      ? (state.lang === 'bn' ? `✓ "${esc(currentPhotoLabel)}" নির্বাচিত (সরাতে ক্লিক)` : `✓ "${esc(currentPhotoLabel)}" Selected`)
+                      : (state.lang === 'bn' ? `+ এই ছবি/কালার (${esc(currentPhotoLabel)}) অর্ডারে নিন` : `+ Select "${esc(currentPhotoLabel)}"`)}
+                  </button>
                 </div>
               ` : ''}
             </div>
@@ -8404,28 +8598,78 @@ export default {
                 </div>
               ` : ''}
 
-              ${Array.isArray(prod.colors) && prod.colors.length ? `
+              ${colorsList.length ? `
                 <div>
-                  <div style="font-size:13px;font-weight:600;margin-bottom:6px;">${t('select_color')} *</div>
+                  <div style="font-size:13px;font-weight:600;margin-bottom:6px;">
+                    ${t('select_color')} *
+                    <span style="font-weight:400;color:var(--text-muted);font-size:12px;">
+                      (${state.lang === 'bn' ? 'একাধিক কালারে ক্লিক করে একসাথে অর্ডার করা যাবে' : 'Tap multiple colors to order together'})
+                    </span>
+                  </div>
                   <div class="variant-options">
-                    ${prod.colors.map((c) => `<button type="button" class="variant-btn ${activePdpState.color === c ? 'active' : ''}" data-pdp-color="${esc(c)}">${esc(c)}</button>`).join('')}
+                    ${colorsList.map((c, idx) => {
+                      const picked = selectedColors.find((it) => it.key === c);
+                      const swatch = resolveColorSwatch(c);
+                      return `
+                        <button type="button" class="variant-btn ${picked ? 'active' : ''}" data-pdp-color="${esc(c)}" data-pdp-color-idx="${idx}">
+                          ${swatch ? `<span style="width:12px;height:12px;border-radius:999px;background:${swatch};border:1px solid rgba(0,0,0,0.22);display:inline-block;"></span>` : ''}
+                          <span>${esc(c)}${picked ? ` ✓ (${picked.qty})` : ''}</span>
+                        </button>
+                      `;
+                    }).join('')}
                   </div>
                 </div>
               ` : ''}
 
-              <div>
-                <div style="font-size:13px;font-weight:600;margin-bottom:6px;">${t('quantity')}</div>
-                <div class="qty-stepper">
-                  <button type="button" id="pdp-qty-dec">-</button>
-                  <span id="pdp-qty-val">${activePdpState.qty}</span>
-                  <button type="button" id="pdp-qty-inc">+</button>
+              ${selectedColors.length > 0 ? `
+                <div id="pdp-multi-selection-box" class="pdp-multi-box">
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                    <strong style="font-size:13px;">${state.lang === 'bn' ? `নির্বাচিত কালার ও পরিমাণ (${selectedColors.length} ধরন, মোট ${totalSelectedMultiQty} পিস)` : `Selected Colors (${totalSelectedMultiQty} pc)`}</strong>
+                    <span style="font-size:13px;font-weight:700;color:var(--text-primary);">${formatPrice(totalSelectedMultiAmount)}</span>
+                  </div>
+                  ${selectedColors.map((item, sIdx) => {
+                    const vInfo = resolveVariantForChoice(activePdpState.size, item.color);
+                    const lineTotal = vInfo.unitPrice * Math.max(1, Number(item.qty || 1));
+                    return `
+                      <div class="pdp-multi-row">
+                        <img src="${esc(item.imgUrl || activeImg.url)}" alt="${esc(item.color)}" />
+                        <div style="flex:1;min-width:0;">
+                          <div style="font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(item.color)}</div>
+                          <div style="font-size:11.5px;color:var(--text-muted);">${formatPrice(vInfo.unitPrice)} × ${item.qty} = <strong>${formatPrice(lineTotal)}</strong></div>
+                        </div>
+                        <div class="qty-stepper" style="height:32px;">
+                          <button type="button" style="width:30px;height:32px;font-size:14px;" data-multi-qty-dec="${sIdx}">-</button>
+                          <span style="min-width:28px;font-size:13px;">${item.qty}</span>
+                          <button type="button" style="width:30px;height:32px;font-size:14px;" data-multi-qty-inc="${sIdx}">+</button>
+                        </div>
+                        <button type="button" class="btn btn-outline btn-sm" style="padding:4px 8px;color:var(--danger);min-height:32px;" data-multi-remove="${sIdx}" aria-label="Remove">×</button>
+                      </div>
+                    `;
+                  }).join('')}
                 </div>
-              </div>
+              ` : `
+                <div>
+                  <div style="font-size:13px;font-weight:600;margin-bottom:6px;">${t('quantity')}</div>
+                  <div class="qty-stepper">
+                    <button type="button" id="pdp-qty-dec">-</button>
+                    <span id="pdp-qty-val">${activePdpState.qty}</span>
+                    <button type="button" id="pdp-qty-inc">+</button>
+                  </div>
+                </div>
+              `}
 
               <div style="display:grid;grid-template-columns:1fr;gap:10px;margin-top:6px;">
                 <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
-                  <button type="button" id="pdp-add-cart" class="btn btn-primary" ${maxStock <= 0 ? 'disabled' : ''}>${t('add_to_cart')}</button>
-                  <button type="button" id="pdp-buy-now" class="btn btn-accent" ${maxStock <= 0 ? 'disabled' : ''}>${t('buy_now')}</button>
+                  <button type="button" id="pdp-add-cart" class="btn btn-primary" ${maxStock <= 0 ? 'disabled' : ''}>
+                    ${selectedColors.length > 1
+                      ? (state.lang === 'bn' ? `${totalSelectedMultiQty}টি পণ্য কার্টে দিন` : `Add ${totalSelectedMultiQty} Items to Cart`)
+                      : t('add_to_cart')}
+                  </button>
+                  <button type="button" id="pdp-buy-now" class="btn btn-accent" ${maxStock <= 0 ? 'disabled' : ''}>
+                    ${selectedColors.length > 1
+                      ? (state.lang === 'bn' ? `${totalSelectedMultiQty}টি একসাথে অর্ডার করুন` : `Order ${totalSelectedMultiQty} Items`)
+                      : t('buy_now')}
+                  </button>
                 </div>
                 <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
                   <button type="button" id="pdp-wishlist-btn" class="btn btn-outline">${state.wishlist.includes(prod.id) ? '♥ Wishlisted' : '♡ Add to Wishlist'}</button>
@@ -8448,6 +8692,27 @@ export default {
               </div>
             </div>
           </div>
+
+          ${youtubeVideoId ? `
+            <section class="pdp-video-section" aria-label="${state.lang === 'bn' ? 'পণ্যের ইউটিউব ভিডিও' : 'Product Video'}">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px;">
+                <h2 class="section-title" style="margin:0;">${state.lang === 'bn' ? 'পণ্যের ভিডিও রিভিউ' : 'Product Video'}</h2>
+                <a href="https://www.youtube.com/watch?v=${esc(youtubeVideoId)}" target="_blank" rel="noopener noreferrer" style="font-size:13px;font-weight:600;text-decoration:underline;color:var(--text-secondary);">
+                  ${state.lang === 'bn' ? 'YouTube-এ দেখুন ↗' : 'Watch on YouTube ↗'}
+                </a>
+              </div>
+              <div class="pdp-video-frame">
+                <iframe
+                  src="https://www.youtube.com/embed/${esc(youtubeVideoId)}?rel=0"
+                  title="${esc(title)} Video"
+                  loading="lazy"
+                  referrerpolicy="strict-origin-when-cross-origin"
+                  allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                  allowfullscreen
+                ></iframe>
+              </div>
+            </section>
+          ` : ''}
 
           <!-- Track Your Order (Real-Time Firestore Status Indicator) -->
           <section id="pdp-track-order-section" class="pdp-track-section" aria-label="${esc(t('track_title'))}">
@@ -8643,6 +8908,31 @@ export default {
         }
       });
 
+      const togglePhotoOrColorSelection = (label, imgIdx) => {
+        const safeIdx = Math.max(0, Math.min(imgs.length - 1, Number(imgIdx) || 0));
+        const existingIdx = activePdpState.selectedColors.findIndex((it) => it.key === label || (imgs.length > 1 && !colorsList.length && it.imgIdx === safeIdx));
+        if (existingIdx >= 0) {
+          activePdpState.selectedColors.splice(existingIdx, 1);
+          activePdpState.color = activePdpState.selectedColors[activePdpState.selectedColors.length - 1]?.color || '';
+        } else {
+          const curTotal = activePdpState.selectedColors.reduce((s, it) => s + Number(it.qty || 1), 0);
+          if (maxStock > 0 && curTotal >= maxStock) {
+            showToast(state.lang === 'bn' ? `সর্বোচ্চ ${maxStock} পিস স্টক আছে` : `Maximum available stock is ${maxStock}`, 'error');
+            return;
+          }
+          activePdpState.selectedColors.push({
+            key: label,
+            color: label,
+            imgIdx: safeIdx,
+            imgUrl: imgs[safeIdx]?.url || imgs[0].url,
+            qty: 1
+          });
+          activePdpState.color = label;
+        }
+        activePdpState.imgIdx = safeIdx;
+        renderPDP(prod.id);
+      };
+
       host.querySelectorAll('[data-pdp-thumb]').forEach((btn) => {
         btn.addEventListener('click', () => {
           const nextIdx = Number(btn.getAttribute('data-pdp-thumb'));
@@ -8653,12 +8943,34 @@ export default {
           }
           const mainImgEl = document.querySelector('#pdp-main-media img');
           const counterEl = document.getElementById('pdp-main-counter');
+          const curPhotoBtn = document.getElementById('pdp-add-current-photo-sel');
           if (mainImgEl) mainImgEl.src = imgs[nextIdx].url;
           if (counterEl) counterEl.textContent = `${nextIdx + 1} / ${imgs.length}`;
           host.querySelectorAll('[data-pdp-thumb]').forEach((b, idx) => {
             b.classList.toggle('active', idx === nextIdx);
           });
+          if (curPhotoBtn) {
+            const lbl = resolvePhotoColorLabel(nextIdx);
+            const picked = activePdpState.selectedColors.some((it) => it.key === lbl || it.imgIdx === nextIdx);
+            curPhotoBtn.textContent = picked
+              ? (state.lang === 'bn' ? `✓ "${lbl}" নির্বাচিত (সরাতে ক্লিক)` : `✓ "${lbl}" Selected`)
+              : (state.lang === 'bn' ? `+ এই ছবি/কালার (${lbl}) অর্ডারে নিন` : `+ Select "${lbl}"`);
+          }
         });
+      });
+      host.querySelectorAll('[data-pdp-pick-photo]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const nextIdx = Number(btn.getAttribute('data-pdp-pick-photo'));
+          if (!imgs[nextIdx]) return;
+          const label = resolvePhotoColorLabel(nextIdx);
+          togglePhotoOrColorSelection(label, nextIdx);
+        });
+      });
+      document.getElementById('pdp-add-current-photo-sel')?.addEventListener('click', () => {
+        const idxNow = Math.max(0, Math.min(imgs.length - 1, Number(activePdpState.imgIdx) || 0));
+        const label = resolvePhotoColorLabel(idxNow);
+        togglePhotoOrColorSelection(label, idxNow);
       });
       host.querySelectorAll('[data-pdp-size]').forEach((btn) => {
         btn.addEventListener('click', () => {
@@ -8668,7 +8980,46 @@ export default {
       });
       host.querySelectorAll('[data-pdp-color]').forEach((btn) => {
         btn.addEventListener('click', () => {
-          activePdpState.color = btn.getAttribute('data-pdp-color');
+          const colorVal = btn.getAttribute('data-pdp-color');
+          const colorIdx = Number(btn.getAttribute('data-pdp-color-idx'));
+          const mappedIdx = resolveColorImgIndex(colorVal, Number.isFinite(colorIdx) ? colorIdx : 0);
+          togglePhotoOrColorSelection(colorVal, mappedIdx);
+        });
+      });
+      host.querySelectorAll('[data-multi-qty-dec]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const i = Number(btn.getAttribute('data-multi-qty-dec'));
+          const item = activePdpState.selectedColors[i];
+          if (!item) return;
+          if (item.qty > 1) {
+            item.qty--;
+            renderPDP(prod.id);
+          } else {
+            activePdpState.selectedColors.splice(i, 1);
+            activePdpState.color = activePdpState.selectedColors[activePdpState.selectedColors.length - 1]?.color || '';
+            renderPDP(prod.id);
+          }
+        });
+      });
+      host.querySelectorAll('[data-multi-qty-inc]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const i = Number(btn.getAttribute('data-multi-qty-inc'));
+          const item = activePdpState.selectedColors[i];
+          if (!item) return;
+          const curTotal = activePdpState.selectedColors.reduce((s, it) => s + Number(it.qty || 1), 0);
+          if (curTotal < maxStock) {
+            item.qty++;
+            renderPDP(prod.id);
+          } else {
+            showToast(state.lang === 'bn' ? 'সর্বোচ্চ স্টক সীমা পূর্ণ হয়েছে' : 'Maximum available stock reached', 'error');
+          }
+        });
+      });
+      host.querySelectorAll('[data-multi-remove]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const i = Number(btn.getAttribute('data-multi-remove'));
+          activePdpState.selectedColors.splice(i, 1);
+          activePdpState.color = activePdpState.selectedColors[activePdpState.selectedColors.length - 1]?.color || '';
           renderPDP(prod.id);
         });
       });
@@ -8692,35 +9043,55 @@ export default {
           showToast(t('select_size'), 'error');
           return false;
         }
-        if (Array.isArray(prod.colors) && prod.colors.length && !activePdpState.color) {
+        if (colorsList.length && !activePdpState.selectedColors.length && !activePdpState.color) {
           showToast(t('select_color'), 'error');
           return false;
         }
-        if (activePdpState.qty > maxStock || maxStock <= 0) {
+        const totalDesiredQty = activePdpState.selectedColors.length
+          ? activePdpState.selectedColors.reduce((s, it) => s + Number(it.qty || 1), 0)
+          : activePdpState.qty;
+        if (totalDesiredQty > maxStock || maxStock <= 0) {
           showToast(t('out_of_stock'), 'error');
           return false;
         }
         return true;
       };
 
+      const addActivePdpSelectionsToCart = () => {
+        if (activePdpState.selectedColors.length) {
+          const list = activePdpState.selectedColors;
+          list.forEach((item) => {
+            const vInfo = resolveVariantForChoice(activePdpState.size, item.color);
+            addToCart(prod, activePdpState.size, item.color, item.qty, vInfo.unitPrice, vInfo.sku, item.imgUrl, { silent: true });
+          });
+          const countUnits = list.reduce((s, it) => s + Number(it.qty || 1), 0);
+          showToast(
+            state.lang === 'bn'
+              ? `${list.length}টি কালার (মোট ${countUnits} পিস) কার্টে যোগ হয়েছে!`
+              : `Added ${list.length} color(s) (${countUnits} pc) to cart!`,
+            'success'
+          );
+        } else {
+          const selectedImgUrl = imgs[activePdpState.imgIdx]?.url || getProductMainImage(prod);
+          addToCart(prod, activePdpState.size, activePdpState.color, activePdpState.qty, unitPrice, variantSku, selectedImgUrl);
+        }
+      };
+
       document.getElementById('pdp-add-cart')?.addEventListener('click', () => {
         if (!validateVariant()) return;
-        const selectedImgUrl = imgs[activePdpState.imgIdx]?.url || getProductMainImage(prod);
-        addToCart(prod, activePdpState.size, activePdpState.color, activePdpState.qty, unitPrice, variantSku, selectedImgUrl);
+        addActivePdpSelectionsToCart();
         openCartDrawer();
       });
 
       document.getElementById('pdp-buy-now')?.addEventListener('click', () => {
         if (!validateVariant()) return;
-        const selectedImgUrl = imgs[activePdpState.imgIdx]?.url || getProductMainImage(prod);
-        addToCart(prod, activePdpState.size, activePdpState.color, activePdpState.qty, unitPrice, variantSku, selectedImgUrl);
+        addActivePdpSelectionsToCart();
         navigateTo('#checkout');
       });
 
       document.getElementById('pdp-whatsapp-btn')?.addEventListener('click', () => {
         if (!validateVariant()) return;
-        const selectedImgUrl = imgs[activePdpState.imgIdx]?.url || getProductMainImage(prod);
-        addToCart(prod, activePdpState.size, activePdpState.color, activePdpState.qty, unitPrice, variantSku, selectedImgUrl);
+        addActivePdpSelectionsToCart();
         navigateTo('#checkout');
       });
 
@@ -8842,7 +9213,7 @@ export default {
       }
     }
 
-    function addToCart(product, size = '', color = '', qty = 1, overridePrice = null, overrideSku = null, overrideImageUrl = null) {
+    function addToCart(product, size = '', color = '', qty = 1, overridePrice = null, overrideSku = null, overrideImageUrl = null, options = {}) {
       const unitPrice = overridePrice ?? getProductPrice(product);
       const sku = overrideSku || product.sku;
       const pickedImg = overrideImageUrl || getProductMainImage(product);
@@ -8880,7 +9251,9 @@ export default {
         value: Number(unitPrice || 0) * Math.max(1, Number(qty || 1)),
         currency: 'BDT'
       });
-      showToast(state.lang === 'bn' ? 'কার্টে যোগ করা হয়েছে' : 'Added to cart', 'success');
+      if (!options?.silent) {
+        showToast(state.lang === 'bn' ? 'কার্টে যোগ করা হয়েছে' : 'Added to cart', 'success');
+      }
     }
 
     function toggleWishlist(productId) {
@@ -12001,6 +12374,11 @@ export default {
             </div>
 
             <div>
+              <label style="font-size:12px;font-weight:600;">${state.lang === 'bn' ? 'পণ্যের ইউটিউব ভিডিও লিংক (ঐচ্ছিক)' : 'Product YouTube Video Link (Optional)'}</label>
+              <input type="url" id="pf-youtube-url" class="form-control" maxlength="300" placeholder="https://www.youtube.com/watch?v=... বা https://youtu.be/..." value="${esc(p.youtubeUrl || '')}" />
+            </div>
+
+            <div>
               <label style="font-size:12px;font-weight:600;">Short Description</label>
               <input type="text" id="pf-short-desc" class="form-control" maxlength="500" value="${esc(p.shortDescription || '')}" />
             </div>
@@ -12150,6 +12528,7 @@ export default {
               <div data-upload-status="${idx}" style="font-size:10px;font-weight:600;color:${im.status === 'error' ? 'var(--danger)' : (im.status === 'done' ? '#15803d' : 'var(--text-muted)')};">
                 ${im.status === 'error' ? 'Failed' : (im.status === 'uploading' ? `Uploading ${im.progress || 0}%` : (im.isMain ? '✓ MAIN IMAGE' : `✓ Ready #${idx + 1}`))}
               </div>
+              <input type="text" class="form-control" style="min-height:26px;padding:2px 6px;font-size:11px;margin-bottom:4px;" maxlength="60" placeholder="${state.lang === 'bn' ? 'ছবির কালার (ঐচ্ছিক)' : 'Color (optional)'}" value="${esc(im.color || '')}" data-img-color="${idx}" />
               <div style="display:flex;gap:4px;flex-wrap:wrap;">
                 <button type="button" class="btn btn-outline btn-sm" style="min-height:26px;padding:2px 6px;font-size:11px;" data-img-main="${idx}">Main</button>
                 <button type="button" class="btn btn-outline btn-sm" style="min-height:26px;padding:2px 6px;font-size:11px;" data-img-up="${idx}">↑</button>
@@ -12160,6 +12539,14 @@ export default {
           `).join('');
         };
         renderImagePreviews();
+        document.getElementById('pf-image-previews')?.addEventListener('input', (e) => {
+          const inp = e.target.closest('[data-img-color]');
+          if (!inp) return;
+          const idx = Number(inp.getAttribute('data-img-color'));
+          if (editorProductImages[idx]) {
+            editorProductImages[idx].color = inp.value.trim().slice(0, 60);
+          }
+        });
 
         const activeUploadPromises = new Set();
         const processFileQueue = (files) => {
@@ -12423,12 +12810,18 @@ export default {
             let cleanImages = editorProductImages
               .filter((im) => im && im.status !== 'error' && im.url && !String(im.url).startsWith('blob:'))
               .slice(0, 500)
-              .map((im, idx) => ({
-                url: String(im.url),
-                storagePath: String(im.storagePath || '').slice(0, 500),
-                isMain: Boolean(im.isMain),
-                order: idx
-              }));
+              .map((im, idx) => {
+                const obj = {
+                  url: String(im.url),
+                  storagePath: String(im.storagePath || '').slice(0, 500),
+                  isMain: Boolean(im.isMain),
+                  order: idx
+                };
+                if (im.color && String(im.color).trim()) {
+                  obj.color = String(im.color).trim().slice(0, 60);
+                }
+                return obj;
+              });
             if (cleanImages.length && !cleanImages.some((im) => im.isMain)) {
               cleanImages[0].isMain = true;
             }
@@ -12488,6 +12881,7 @@ export default {
               isTrending: document.getElementById('pf-trending').checked,
               isSpecialCollection: document.getElementById('pf-special').checked,
               isFlashSale: document.getElementById('pf-flash').checked,
+              youtubeUrl: normalizeYouTubeUrl(document.getElementById('pf-youtube-url')?.value || ''),
               active: document.getElementById('pf-active').checked,
               published: document.getElementById('pf-published').checked,
               createdAt: createdAtVal,
@@ -15463,6 +15857,7 @@ export default {
             isTrending: Boolean(orig.isTrending),
             isSpecialCollection: Boolean(orig.isSpecialCollection),
             isFlashSale: Boolean(orig.isFlashSale),
+            youtubeUrl: normalizeYouTubeUrl(orig.youtubeUrl || ''),
             active: Boolean(orig.active ?? true),
             published: Boolean(orig.published ?? true),
             createdAt: serverTimestamp(),
