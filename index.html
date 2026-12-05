@@ -2223,14 +2223,31 @@
       background: #f5f5f5;
     }
 
-    .social-embed-frame {
+    .social-embed-frame,
+    .social-video-player {
       position: relative;
       z-index: 2;
       width: 100%;
       height: 100%;
       border: 0;
       display: block;
-      background: transparent;
+      background: #0f1115;
+    }
+
+    .social-video-player {
+      object-fit: cover;
+    }
+
+    .social-post-card.is-video-fallback .social-video-player {
+      display: none;
+    }
+
+    .social-post-card.is-video-fallback .social-post-fallback-card {
+      display: flex;
+    }
+
+    .social-post-card.is-video-fallback .social-card-play-overlay {
+      display: none;
     }
 
     .social-post-media img {
@@ -5112,6 +5129,124 @@ export default {
         return jsonResponse({ ok: true, dispatched: true, consignment: rec }, 200, request, env);
       } catch (err) { return jsonResponse({ error: err.message || 'Auto-dispatch failed' }, 502, request, env); }
     }
+    const ALLOWED_SOCIAL_HOSTS = [
+      '.cdninstagram.com', '.fbcdn.net', '.tiktokcdn.com', '.tiktokcdn-us.com',
+      '.tiktokcdn-eu.com', '.tiktokcdn-in.com', '.ttwstatic.com', '.ibytedtos.com'
+    ];
+    const isAllowedMediaUrl = (raw) => {
+      try {
+        const u = new URL(raw);
+        if (u.protocol !== 'https:') return null;
+        const h = u.hostname.toLowerCase();
+        if (!h || h === 'localhost' || /^\\d+\\.\\d+\\.\\d+\\.\\d+$/.test(h) || h.includes(':')) return null;
+        return ALLOWED_SOCIAL_HOSTS.some((s) => h.endsWith(s)) ? u : null;
+      } catch { return null; }
+    };
+    const decodeDoubleEscaped = (raw) => {
+      let s = String(raw || '');
+      try { s = JSON.parse('"' + s.replace(/"/g, '\\\\"') + '"'); } catch {}
+      if (s.includes('\\\\/') || s.includes('\\\\u002')) {
+        try { s = JSON.parse('"' + s.replace(/"/g, '\\\\"') + '"'); }
+        catch { s = s.replace(/\\\\u0026/gi, '&').replace(/\\\\u002F/gi, '/').replace(/\\\\u0025/gi, '%').replace(/\\\\\\//g, '/'); }
+      }
+      return s.replace(/\\\\\\//g, '/').trim();
+    };
+    if (path === '/api/social/media' && request.method === 'GET') {
+      const target = isAllowedMediaUrl(url.searchParams.get('url') || '');
+      if (!target) return jsonResponse({ error: 'Allowed CDN URL required' }, 400, request, env);
+      try {
+        const hdrs = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0.0.0 Safari/537.36' };
+        const rng = request.headers.get('Range');
+        if (rng) hdrs.Range = rng;
+        const up = await fetch(target.toString(), { headers: hdrs });
+        if (!up.ok && up.status !== 206) return new Response(null, { status: 502, headers: corsHeaders(request, env) });
+        const ct = up.headers.get('content-type') || '';
+        if (!ct.startsWith('image/') && !ct.startsWith('video/')) return new Response(null, { status: 415, headers: corsHeaders(request, env) });
+        const outH = { ...corsHeaders(request, env), 'Content-Type': ct, 'Cross-Origin-Resource-Policy': 'cross-origin', 'Cache-Control': 'public, max-age=1800' };
+        for (const h of ['accept-ranges', 'content-range', 'content-length']) { const v = up.headers.get(h); if (v) outH[h] = v; }
+        return new Response(up.body, { status: up.status, headers: outH });
+      } catch { return new Response(null, { status: 502, headers: corsHeaders(request, env) }); }
+    }
+    if (path === '/api/social/oembed' && request.method === 'GET') {
+      const rawUrl = String(url.searchParams.get('url') || '').trim();
+      let pu;
+      try { pu = new URL(rawUrl); } catch { return jsonResponse({ error: 'Invalid URL' }, 400, request, env); }
+      const h = pu.hostname.toLowerCase();
+      const isTT = h === 'tiktok.com' || h.endsWith('.tiktok.com');
+      const isIG = h === 'instagram.com' || h.endsWith('.instagram.com');
+      if (!isTT && !isIG) return jsonResponse({ error: 'Unsupported URL' }, 400, request, env);
+      if (isIG) {
+        const m = rawUrl.match(/instagram\\.com\\/(?:[^/?#]+\\/)?(reel|reels|p|tv)\\/([A-Za-z0-9_-]+)/i);
+        const kind = m ? (m[1].toLowerCase() === 'reels' ? 'reel' : m[1].toLowerCase()) : 'reel';
+        const code = m ? m[2] : '';
+        let authorName = '@msfas_ion20', authorUrl = 'https://www.instagram.com/msfas_ion20/', title = '', thumbnailUrl = '', videoUrl = '';
+        if (code) {
+          try {
+            const emb = await fetch('https://www.instagram.com/p/' + encodeURIComponent(code) + '/embed/captioned/', {
+              headers: { 'User-Agent': 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)' }
+            });
+            if (emb.ok) {
+              const html = await emb.text();
+              const pick = (f) => {
+                const mk = f + '\\\\":\\\\"'; const i = html.indexOf(mk);
+                if (i > -1) { const s = i + mk.length; const e = html.indexOf('\\\\"', s); if (e > s && e - s < 4000) { const d = decodeDoubleEscaped(html.slice(s, e)); if (/^https:\\/\\//i.test(d)) return d; } }
+                return '';
+              };
+              videoUrl = pick('video_url');
+              thumbnailUrl = pick('display_url') || pick('thumbnail_src');
+            }
+          } catch {}
+        }
+        try {
+          const oe = await fetch('https://www.instagram.com/api/v1/oembed/?url=' + encodeURIComponent(rawUrl)).then((r) => r.ok ? r.json() : null).catch(() => null);
+          if (oe) {
+            if (oe.author_name) authorName = '@' + String(oe.author_name).replace(/^@/, '');
+            if (oe.author_url) authorUrl = String(oe.author_url);
+            if (!title && oe.title) title = String(oe.title).slice(0, 300);
+            if (!thumbnailUrl && oe.thumbnail_url) thumbnailUrl = String(oe.thumbnail_url);
+          }
+        } catch {}
+        return jsonResponse({ ok: Boolean(thumbnailUrl || videoUrl || code), platform: 'instagram', postUrl: rawUrl, title, authorName, authorUrl, thumbnailUrl, videoUrl, embedProductId: code, embedUrl: code ? 'https://www.instagram.com/' + kind + '/' + code + '/embed/' : '' }, 200, request, env);
+      }
+      let title = '', thumbnailUrl = '', videoUrl = '', authorName = '', authorUrl = '';
+      const idM = rawUrl.match(/\\/(?:video|v)\\/(\\d{8,24})/i);
+      const cid = idM ? idM[1] : '';
+      try {
+        const html = await fetch(rawUrl, { headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0.0.0 Safari/537.36' } }).then((r) => r.ok ? r.text() : '').catch(() => '');
+        const um = html.match(/<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>([\\s\\S]*?)<\\/script>/);
+        if (um && um[1]) {
+          const item = JSON.parse(um[1])?.__DEFAULT_SCOPE__?.['webapp.video-detail']?.itemInfo?.itemStruct;
+          if (item) {
+            title = String(item.desc || '').slice(0, 300);
+            thumbnailUrl = String(item.video?.cover || item.video?.originCover || item.video?.dynamicCover || '');
+            videoUrl = String(item.video?.playAddr || '');
+            if (item.author?.uniqueId) { authorName = '@' + item.author.uniqueId; authorUrl = 'https://www.tiktok.com/@' + item.author.uniqueId; }
+          }
+        }
+      } catch {}
+      const embedUrl = cid ? 'https://www.tiktok.com/player/v1/' + cid + '?embed_from=oembed&music_info=1&description=1&controls=1&play_button=1&volume_control=1&fullscreen_button=1&rel=0&muted=1&loop=1&autoplay=0' : '';
+      return jsonResponse({ ok: Boolean(embedUrl || videoUrl || thumbnailUrl), platform: 'tiktok', postUrl: rawUrl, title, authorName, authorUrl, thumbnailUrl, videoUrl, embedProductId: cid, embedUrl }, 200, request, env);
+    }
+    if (path === '/api/social/latest' && request.method === 'GET') {
+      const ttHandle = String(url.searchParams.get('tiktokHandle') || 'msafashion20').trim().replace(/^@+/, '').replace(/[^a-zA-Z0-9._]/g, '').slice(0, 60) || 'msafashion20';
+      const igHandle = String(url.searchParams.get('igHandle') || 'msfas_ion20').trim().replace(/^@+/, '').replace(/[^a-zA-Z0-9._]/g, '').slice(0, 60) || 'msfas_ion20';
+      const limit = Math.max(1, Math.min(8, Math.floor(Number(url.searchParams.get('limit') || 4) || 4)));
+      const tiktokPosts = [];
+      try {
+        const html = await fetch('https://www.tiktok.com/embed/@' + encodeURIComponent(ttHandle), { headers: { 'User-Agent': 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)' } }).then((r) => r.ok ? r.text() : '').catch(() => '');
+        const fm = html.match(/<script id="__FRONTITY_CONNECT_STATE__"[^>]*>([\\s\\S]*?)<\\/script>/);
+        if (fm && fm[1]) {
+          const entry = Object.values(JSON.parse(fm[1])?.source?.data || {}).find((v) => Array.isArray(v?.videoList) && v.videoList.length > 0);
+          const items = (entry?.videoList || []).filter((it) => it && !it.privateItem && /^\\d{12,24}$/.test(String(it.id || ''))).sort((a, b) => (BigInt(String(b.id)) > BigInt(String(a.id)) ? 1 : -1)).slice(0, limit);
+          for (const it of items) {
+            const vid = String(it.id);
+            const hc = String(it.authorUniqueId || ttHandle).replace(/^@/, '');
+            tiktokPosts.push({ id: 'tt_live_' + vid, platform: 'tiktok', handle: '@' + hc, authorUrl: 'https://www.tiktok.com/@' + hc, contentId: vid, typeLabel: 'Latest Video', typeLabelBn: 'সর্বশেষ ভিডিও', title: String(it.desc || '').slice(0, 300), caption: String(it.desc || '').slice(0, 300), captionBn: String(it.desc || '').slice(0, 300), thumbnailUrl: String(it.coverUrl || it.originCoverUrl || it.dynamicCoverUrl || ''), imageUrl: String(it.coverUrl || it.originCoverUrl || it.dynamicCoverUrl || ''), videoUrl: String(it.playAddr || ''), postUrl: 'https://www.tiktok.com/@' + hc + '/video/' + vid, embedUrl: 'https://www.tiktok.com/player/v1/' + vid + '?embed_from=oembed&music_info=1&description=1&controls=1&play_button=1&volume_control=1&fullscreen_button=1&rel=0&muted=1&loop=1&autoplay=0', oembedFetched: true, liveDiscovered: true });
+          }
+        }
+      } catch {}
+      return jsonResponse({ ok: true, syncedAt: new Date().toISOString(), tiktokHandle: '@' + ttHandle, igHandle: '@' + igHandle, instagramConfigured: false, tiktok: tiktokPosts, instagram: [] }, 200, request, env);
+    }
     return jsonResponse({ error: 'Not found' }, 404, request, env);
   }
 };`;
@@ -5476,8 +5611,9 @@ export default {
       currentHeroIndex: 0,
       socialFeedFilter: 'all',
       dynamicSocialPosts: [],
-      socialPostsLoading: true,
+      socialPostsLoading: false,
       socialPostsSyncedAt: 0,
+      socialApiBase: null,
       socialPostsOembedCache: {},
       socialActivePlayIds: {},
       socialEmbedErrors: {},
@@ -6390,6 +6526,7 @@ export default {
           }
         };
         applyDynamicBranding();
+        fetchLatestSocialPosts().catch(() => {});
         if (remoteUpdatedMs && loadedTsMs && remoteUpdatedMs > loadedTsMs + 2000) {
           await Promise.allSettled([loadCategories(), loadBanners(), loadProducts(true), loadApprovedReviews()]);
           if (state.products.length) {
@@ -6969,6 +7106,30 @@ export default {
       return baseList;
     }
 
+    function getSocialApiBases() {
+      const bases = [''];
+      const relay = getSteadfastRelayBase();
+      if (relay && !bases.includes(relay)) bases.push(relay);
+      const cf = getCloudFunctionsBase();
+      if (cf && !bases.includes(cf)) bases.push(cf);
+      return bases;
+    }
+
+    function resolveSocialMediaUrl(rawMediaUrl, platform = 'instagram', { forceProxy = false } = {}) {
+      const clean = String(rawMediaUrl || '').trim();
+      if (!/^https?:\/\//i.test(clean)) return '';
+      const isIgCdn = /cdninstagram\.com|fbcdn\.net/i.test(clean);
+      const isStaticHost = /github\.io$/i.test(window.location.hostname);
+      const preferredBase = state.socialApiBase !== null
+        ? state.socialApiBase
+        : (isStaticHost ? getSteadfastRelayBase() : '');
+      // Instagram image CDN sets Cross-Origin-Resource-Policy: same-origin, so proxy via social/media when available
+      if ((forceProxy || (platform === 'instagram' && isIgCdn && !/\.mp4(?:[?#]|$)/i.test(clean))) && preferredBase !== null) {
+        return `${preferredBase}/api/social/media?url=${encodeURIComponent(clean)}`;
+      }
+      return clean;
+    }
+
     async function fetchSocialPostOembedMetadata(postUrl, fallbackPlatform = 'instagram', { forceRefresh = false } = {}) {
       const cleanUrl = String(postUrl || '').trim();
       const parsed = parseSocialPostEmbed(cleanUrl, fallbackPlatform);
@@ -7001,32 +7162,40 @@ export default {
         }
       };
 
-      // 1) Try same-origin /api/social/oembed proxy (supports both Instagram & TikTok public oEmbed JSON)
-      try {
-        const apiResp = await fetch(`/api/social/oembed?url=${encodeURIComponent(cleanUrl)}`, {
-          headers: { Accept: 'application/json' },
-          signal: AbortSignal.timeout(6500)
-        });
-        const ct = apiResp.headers.get('content-type') || '';
-        if (apiResp.ok && ct.includes('application/json')) {
-          const d = await apiResp.json();
-          if (d && d.ok) {
-            const resolved = {
-              platform: d.platform || parsed.platform,
-              handle: d.authorName ? `@${String(d.authorName).replace(/^@/, '')}` : parsed.handle,
-              authorUrl: String(d.authorUrl || '').trim(),
-              title: String(d.title || '').trim(),
-              thumbnailUrl: String(d.thumbnailUrl || '').trim(),
-              contentId: String(d.embedProductId || parsed.contentId || '').trim(),
-              embedUrl: normalizeEmbedSrc(d.embedUrl) || parsed.embedUrl,
-              oembedFetched: true
-            };
-            state.socialPostsOembedCache[cleanUrl] = resolved;
-            return resolved;
+      // 1) Try same-origin /api/social/oembed OR Cloudflare Worker /api/social/oembed proxy
+      const candidateBases = getSocialApiBases();
+      for (const base of candidateBases) {
+        const endpoint = base
+          ? `${base}/api/social/oembed?url=${encodeURIComponent(cleanUrl)}`
+          : `/api/social/oembed?url=${encodeURIComponent(cleanUrl)}`;
+        try {
+          const apiResp = await fetch(endpoint, {
+            headers: { Accept: 'application/json' },
+            signal: AbortSignal.timeout(7000)
+          });
+          const ct = apiResp.headers.get('content-type') || '';
+          if (apiResp.ok && ct.includes('application/json')) {
+            const d = await apiResp.json();
+            if (d && d.ok) {
+              if (state.socialApiBase === null) state.socialApiBase = base;
+              const resolved = {
+                platform: d.platform || parsed.platform,
+                handle: d.authorName ? `@${String(d.authorName).replace(/^@/, '')}` : parsed.handle,
+                authorUrl: String(d.authorUrl || '').trim(),
+                title: String(d.title || '').trim(),
+                thumbnailUrl: String(d.thumbnailUrl || '').trim(),
+                videoUrl: String(d.videoUrl || '').trim(),
+                contentId: String(d.embedProductId || parsed.contentId || '').trim(),
+                embedUrl: normalizeEmbedSrc(d.embedUrl) || parsed.embedUrl,
+                oembedFetched: true
+              };
+              state.socialPostsOembedCache[cleanUrl] = resolved;
+              return resolved;
+            }
           }
+        } catch {
+          // Try next endpoint / static fallback
         }
-      } catch {
-        // Static hosting (e.g. GitHub Pages) falls through cleanly
       }
 
       // 2) Direct CORS-enabled TikTok public oEmbed API (works directly from static hosting too)
@@ -7047,6 +7216,7 @@ export default {
               authorUrl: String(d?.author_url || '').trim(),
               title: String(d?.title || '').trim(),
               thumbnailUrl: String(d?.thumbnail_url || '').trim(),
+              videoUrl: '',
               contentId: String(d?.embed_product_id || parsed.contentId || '').trim(),
               embedUrl: normalizeEmbedSrc(srcMatch ? srcMatch[1] : '') || parsed.embedUrl,
               oembedFetched: true
@@ -7059,7 +7229,7 @@ export default {
         }
       }
 
-      const fallbackResolved = { ...parsed, authorUrl: '', title: '', thumbnailUrl: '', oembedFetched: false };
+      const fallbackResolved = { ...parsed, authorUrl: '', title: '', thumbnailUrl: '', videoUrl: '', oembedFetched: false };
       state.socialPostsOembedCache[cleanUrl] = fallbackResolved;
       return fallbackResolved;
     }
@@ -7084,6 +7254,7 @@ export default {
         typeLabel: item?.typeLabel || (platform === 'tiktok' ? 'Latest Video' : 'Latest Reel'),
         typeLabelBn: item?.typeLabelBn || (platform === 'tiktok' ? 'সর্বশেষ ভিডিও' : 'সর্বশেষ রিলস'),
         imageUrl: String(parsed.thumbnailUrl || item?.imageUrl || '').trim(),
+        videoUrl: String(parsed.videoUrl || item?.videoUrl || '').trim(),
         embedUrl: String(parsed.embedUrl || '').trim(),
         caption: liveTitle || String(item?.caption || '').trim(),
         captionBn: liveTitle || String(item?.captionBn || item?.caption || '').trim(),
@@ -7155,6 +7326,8 @@ export default {
       if (forceRefresh) qs.set('refresh', '1');
 
       const endpoints = [`/api/social/latest?${qs.toString()}`];
+      const relay = getSteadfastRelayBase();
+      if (relay) endpoints.push(`${relay}/api/social/latest?${qs.toString()}`);
       const cfBase = getCloudFunctionsBase();
       if (cfBase) endpoints.push(`${cfBase}/socialLatest?${qs.toString()}`);
 
@@ -7168,6 +7341,11 @@ export default {
           if (!resp.ok || !ct.includes('application/json')) continue;
           const data = await resp.json();
           if (data && data.ok && (Array.isArray(data.tiktok) || Array.isArray(data.instagram))) {
+            if (state.socialApiBase === null) {
+              state.socialApiBase = endpoint.startsWith('http')
+                ? endpoint.replace(/\/api\/social\/latest.*$/, '').replace(/\/socialLatest.*$/, '')
+                : '';
+            }
             return data;
           }
         } catch {
@@ -7179,6 +7357,7 @@ export default {
 
     function mergeLiveAndConfiguredSocialPosts(livePayload, configuredPosts) {
       const seenKeys = new Set();
+      const postByKey = new Map();
       const ttPosts = [];
       const igPosts = [];
 
@@ -7187,8 +7366,19 @@ export default {
         const cleanCid = String(post.contentId || '').trim();
         const cleanHref = String(post.href || post.postUrl || '').trim().split('?')[0].toLowerCase();
         const key = `${post.platform}:${cleanCid || cleanHref || post.id}`;
-        if (!key || seenKeys.has(key)) return;
+        if (!key) return;
+        if (seenKeys.has(key)) {
+          const existing = postByKey.get(key);
+          if (existing) {
+            if (!existing.imageUrl && post.imageUrl) existing.imageUrl = post.imageUrl;
+            if (!existing.videoUrl && post.videoUrl) existing.videoUrl = post.videoUrl;
+            if (!existing.caption && post.caption) existing.caption = post.caption;
+            if (!existing.captionBn && post.captionBn) existing.captionBn = post.captionBn;
+          }
+          return;
+        }
         seenKeys.add(key);
+        postByKey.set(key, post);
         if (post.platform === 'tiktok') ttPosts.push(post);
         else igPosts.push(post);
       };
@@ -7203,6 +7393,7 @@ export default {
           authorUrl: item.authorUrl || '',
           title: item.title || '',
           thumbnailUrl: item.thumbnailUrl || '',
+          videoUrl: item.videoUrl || '',
           contentId: item.contentId || '',
           embedUrl: item.embedUrl || (item.contentId ? buildTikTokPlayerUrl(item.contentId, { autoplay: false, variant: 'player' }) : ''),
           oembedFetched: true
@@ -7217,6 +7408,7 @@ export default {
           authorUrl: item.authorUrl || '',
           title: item.title || '',
           thumbnailUrl: item.thumbnailUrl || '',
+          videoUrl: item.videoUrl || '',
           contentId: item.contentId || '',
           embedUrl: item.embedUrl || parseSocialPostEmbed(item.postUrl, 'instagram').embedUrl,
           oembedFetched: true
@@ -7243,7 +7435,7 @@ export default {
 
     async function fetchLatestSocialPosts({ forceRefresh = false } = {}) {
       if (socialFetchPromise && !forceRefresh) return socialFetchPromise;
-      state.socialPostsLoading = true;
+      state.socialPostsLoading = Boolean(forceRefresh);
       refreshSocialFeedDOM();
 
       const run = (async () => {
@@ -7449,11 +7641,13 @@ export default {
         const ctaText = isTikTok
           ? (state.lang === 'bn' ? 'TikTok-এ সরাসরি দেখুন ↗' : 'Watch on TikTok ↗')
           : (state.lang === 'bn' ? 'Instagram-এ সরাসরি দেখুন ↗' : 'View on Instagram ↗');
-        const isPlaying = Boolean(post.embedUrl && state.socialActivePlayIds[post.id]);
-        const isEmbedError = Boolean(isTikTok && state.socialEmbedErrors[post.id]);
+        const isPlaying = Boolean((post.videoUrl || post.embedUrl) && state.socialActivePlayIds[post.id]);
+        const isEmbedError = Boolean(state.socialEmbedErrors[post.id]);
         const iframeSrc = isPlaying
           ? buildSocialAutoplayEmbedUrl(post.embedUrl, post.platform)
           : post.embedUrl;
+        const posterSrc = post.imageUrl ? resolveSocialMediaUrl(post.imageUrl, post.platform) : '';
+        const videoSrc = post.videoUrl ? resolveSocialMediaUrl(post.videoUrl, post.platform) : '';
         const playBtnLabel = isTikTok
           ? (state.lang === 'bn' ? 'চালান' : 'Play Video')
           : (state.lang === 'bn' ? 'রিলস চালান' : 'Play Reel');
@@ -7461,60 +7655,106 @@ export default {
           ? (state.lang === 'bn' ? 'TikTok-এ ভিডিও দেখুন ↗' : 'Watch on TikTok ↗')
           : (state.lang === 'bn' ? 'Instagram-এ দেখুন ↗' : 'Watch on Instagram ↗');
         const fallbackRetryLabel = state.lang === 'bn' ? 'আবার চেষ্টা করুন' : 'Retry Player';
-        const mediaInner = post.embedUrl
-          ? `
+
+        const fallbackCardHtml = `
+          <div class="social-post-fallback-card" style="${posterSrc ? `background:#0f1115;` : ''}">
+            ${posterSrc ? `<img src="${esc(posterSrc)}" alt="" loading="lazy" referrerpolicy="no-referrer" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:0.42;" onerror="this.remove();" />` : ''}
+            <div style="position:relative;z-index:1;display:flex;flex-direction:column;justify-content:space-between;height:100%;">
+              <div class="social-post-fallback-top">
+                <span class="social-post-fallback-brand">${isTikTok ? ttIcon : igIcon}<span>${esc(post.handle)}</span></span>
+                <span>${esc(platformLabel)}</span>
+              </div>
+              <div class="social-post-fallback-center">
+                <a href="${esc(post.href)}" target="_blank" rel="noopener noreferrer" class="social-post-fallback-play social-fallback-link" aria-label="${esc(fallbackWatchLabel)}">
+                  <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="7 4 21 12 7 20 7 4"/></svg>
+                </a>
+                ${caption ? `<p class="social-post-fallback-caption">${esc(caption)}</p>` : ''}
+              </div>
+              <div class="social-post-fallback-actions">
+                <a href="${esc(post.href)}" target="_blank" rel="noopener noreferrer" class="btn btn-primary btn-sm social-fallback-link" style="background:#ffffff;color:#111111;border-color:#ffffff;">${esc(fallbackWatchLabel)}</a>
+                ${post.videoUrl || (isTikTok && post.embedUrl) ? `<button type="button" class="social-post-fallback-retry" data-social-retry="${esc(post.id)}">${esc(fallbackRetryLabel)}</button>` : ''}
+              </div>
+            </div>
+          </div>
+        `;
+
+        let mediaInner = '';
+        if (videoSrc) {
+          // Direct native HTML5 MP4 video for BOTH TikTok & Instagram (works cleanly without iframe blocking)
+          mediaInner = `
             <div class="social-media-fallback" aria-hidden="true">
-              ${post.imageUrl ? `<img src="${esc(post.imageUrl)}" alt="" loading="lazy" referrerpolicy="no-referrer" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:0.25;" onerror="this.remove();" />` : ''}
+              ${posterSrc ? `<img src="${esc(posterSrc)}" alt="" loading="lazy" referrerpolicy="no-referrer" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:0.4;" onerror="this.remove();" />` : ''}
               ${isTikTok ? ttIcon : igIcon}
               <span>${esc(platformLabel)} · ${esc(post.handle)}</span>
+            </div>
+            <video
+              class="social-video-player"
+              src="${esc(videoSrc)}"
+              data-raw-video="${esc(post.videoUrl)}"
+              ${posterSrc ? `poster="${esc(posterSrc)}"` : ''}
+              controls
+              playsinline
+              muted
+              loop
+              preload="metadata"
+              referrerpolicy="no-referrer"
+            ></video>
+            <button type="button" class="social-card-play-overlay" data-social-play-trigger="${esc(post.id)}" aria-label="${esc(`${platformLabel}: ${playBtnLabel}`)}">
+              <span class="social-card-play-btn">${playSvg}<span>${esc(playBtnLabel)}</span></span>
+            </button>
+            ${fallbackCardHtml}
+          `;
+        } else if (isTikTok && post.embedUrl) {
+          // Fallback to TikTok player/v1 iframe if direct MP4 wasn't exposed
+          mediaInner = `
+            <div class="social-media-fallback" aria-hidden="true">
+              ${posterSrc ? `<img src="${esc(posterSrc)}" alt="" loading="lazy" referrerpolicy="no-referrer" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:0.25;" onerror="this.remove();" />` : ''}
+              ${ttIcon}
+              <span>TikTok · ${esc(post.handle)}</span>
             </div>
             <iframe
               class="social-embed-frame"
               src="${esc(iframeSrc)}"
               data-autoplay="${isPlaying ? '1' : '0'}"
-              title="${esc(`${platformLabel} ${post.handle} live post`)}"
+              title="${esc(`TikTok ${post.handle} live post`)}"
               loading="eager"
               allow="accelerometer; autoplay; clipboard-write; encrypted-media; fullscreen; gyroscope; picture-in-picture; web-share"
               allowfullscreen
               referrerpolicy="strict-origin-when-cross-origin"
             ></iframe>
-            <button type="button" class="social-card-play-overlay" data-social-play-trigger="${esc(post.id)}" aria-label="${esc(`${platformLabel}: ${playBtnLabel}`)}">
+            <button type="button" class="social-card-play-overlay" data-social-play-trigger="${esc(post.id)}" aria-label="${esc(`TikTok: ${playBtnLabel}`)}">
               <span class="social-card-play-btn">${playSvg}<span>${esc(playBtnLabel)}</span></span>
             </button>
-            ${isTikTok ? `
-              <div class="social-post-fallback-card">
+            ${fallbackCardHtml}
+          `;
+        } else {
+          // Instagram without MP4 (never mount blocked X-Frame-Options: DENY iframe; render high-fashion Reel poster card)
+          mediaInner = `
+            <a href="${esc(post.href)}" target="_blank" rel="noopener noreferrer" class="social-fallback-link" style="display:block;width:100%;height:100%;position:relative;background:#12141a;">
+              ${posterSrc
+                ? `<img src="${esc(posterSrc)}" alt="${esc(caption || `${platformLabel} post`)}" loading="lazy" referrerpolicy="no-referrer" style="width:100%;height:100%;object-fit:cover;" onerror="this.style.display='none';" />`
+                : ''}
+              <div class="social-post-fallback-card" style="display:flex;background:${posterSrc ? 'linear-gradient(to top, rgba(13,14,18,0.86) 0%, rgba(13,14,18,0.22) 55%, rgba(13,14,18,0.55) 100%)' : ''};">
                 <div class="social-post-fallback-top">
-                  <span class="social-post-fallback-brand">${ttIcon}<span>${esc(post.handle)}</span></span>
-                  <span>TikTok</span>
+                  <span class="social-post-fallback-brand">${isTikTok ? ttIcon : igIcon}<span>${esc(post.handle)}</span></span>
+                  <span>${esc(platformLabel)}</span>
                 </div>
                 <div class="social-post-fallback-center">
-                  <a href="${esc(post.href)}" target="_blank" rel="noopener noreferrer" class="social-post-fallback-play social-fallback-link" aria-label="${esc(fallbackWatchLabel)}">
-                    <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="7 4 21 12 7 20 7 4"/></svg>
-                  </a>
+                  <span class="social-post-fallback-play">${playSvg}</span>
                   ${caption ? `<p class="social-post-fallback-caption">${esc(caption)}</p>` : ''}
                 </div>
                 <div class="social-post-fallback-actions">
-                  <a href="${esc(post.href)}" target="_blank" rel="noopener noreferrer" class="btn btn-primary btn-sm social-fallback-link" style="background:#ffffff;color:#111111;border-color:#ffffff;">${esc(fallbackWatchLabel)}</a>
-                  <button type="button" class="social-post-fallback-retry" data-social-retry="${esc(post.id)}">${esc(fallbackRetryLabel)}</button>
+                  <span class="btn btn-primary btn-sm" style="background:#ffffff;color:#111111;border-color:#ffffff;">${esc(fallbackWatchLabel)}</span>
                 </div>
               </div>
-            ` : ''}
-          `
-          : `
-            <a href="${esc(post.href)}" target="_blank" rel="noopener noreferrer" style="display:block;width:100%;height:100%;">
-              ${post.imageUrl
-                ? `<img src="${esc(post.imageUrl)}" alt="${esc(caption || `${platformLabel} post`)}" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';" />`
-                : ''}
-              <div class="social-media-fallback" style="${post.imageUrl ? 'display:none;' : 'display:flex;'}">
-                ${isTikTok ? ttIcon : igIcon}
-                <span>${esc(platformLabel)} · ${esc(post.handle)}</span>
-              </div>
-              ${isTikTok ? `<span class="social-reel-play" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg></span>` : ''}
             </a>
           `;
+        }
+
+        const usesEmbedLayout = Boolean(videoSrc || (isTikTok && post.embedUrl) || post.platform === 'instagram');
         return `
-          <article class="social-post-card ${isPlaying ? 'is-playing' : ''} ${isEmbedError ? 'is-embed-error' : ''}" data-social-card="${esc(post.id)}" data-social-platform="${esc(post.platform)}" data-social-content-id="${esc(post.contentId || '')}" data-social-embed="${esc(post.embedUrl || '')}">
-            <div class="social-post-media ${post.embedUrl ? 'social-post-media--embed' : ''}">
+          <article class="social-post-card ${isPlaying ? 'is-playing' : ''} ${isEmbedError ? 'is-embed-error' : ''}" data-social-card="${esc(post.id)}" data-social-platform="${esc(post.platform)}" data-social-content-id="${esc(post.contentId || '')}" data-social-embed="${esc(post.embedUrl || '')}" data-social-video="${esc(videoSrc)}">
+            <div class="social-post-media ${usesEmbedLayout ? 'social-post-media--embed' : ''}">
               ${mediaInner}
             </div>
             <div class="social-post-meta">
@@ -11452,14 +11692,21 @@ export default {
         const cardId = socialRetryBtn.getAttribute('data-social-retry');
         const rawEmbed = card?.getAttribute('data-social-embed') || '';
         const platform = card?.getAttribute('data-social-platform') || 'tiktok';
-        if (card && cardId && rawEmbed) {
+        if (card && cardId) {
           delete state.socialEmbedErrors[cardId];
           delete state.socialEmbedReady[cardId];
           state.socialActivePlayIds[cardId] = true;
-          card.classList.remove('is-embed-error');
+          card.classList.remove('is-embed-error', 'is-video-fallback');
           card.classList.add('is-playing');
+          const videoEl = card.querySelector('video.social-video-player');
+          if (videoEl) {
+            videoEl.load();
+            videoEl.muted = false;
+            videoEl.play().catch(() => { videoEl.muted = true; videoEl.play().catch(() => {}); });
+            return;
+          }
           const iframe = card.querySelector('iframe.social-embed-frame');
-          if (iframe) {
+          if (iframe && rawEmbed) {
             delete iframe.dataset.fallbackStage;
             iframe.dataset.stageChangedAt = String(Date.now());
             iframe.src = buildSocialAutoplayEmbedUrl(rawEmbed, platform);
@@ -11472,7 +11719,22 @@ export default {
         const cardId = socialCard.getAttribute('data-social-card');
         const rawEmbed = socialCard.getAttribute('data-social-embed');
         const platform = socialCard.getAttribute('data-social-platform') || 'instagram';
-        if (cardId && rawEmbed) {
+        const videoEl = socialCard.querySelector('video.social-video-player');
+        if (cardId && videoEl && !socialCard.classList.contains('is-video-fallback')) {
+          state.socialActivePlayIds[cardId] = true;
+          socialCard.classList.remove('is-embed-error');
+          socialCard.classList.add('is-playing');
+          if (!e.target.closest('video.social-video-player')) {
+            if (videoEl.paused) {
+              videoEl.muted = false;
+              videoEl.play().catch(() => { videoEl.muted = true; videoEl.play().catch(() => {}); });
+            } else {
+              videoEl.pause();
+            }
+          }
+          return;
+        }
+        if (cardId && rawEmbed && platform === 'tiktok') {
           delete state.socialEmbedErrors[cardId];
           state.socialActivePlayIds[cardId] = true;
           socialCard.classList.remove('is-embed-error');
@@ -11484,7 +11746,7 @@ export default {
             if (iframe.src !== autoplayUrl) {
               delete state.socialEmbedReady[cardId];
               iframe.src = autoplayUrl;
-            } else if (platform === 'tiktok') {
+            } else {
               sendTikTokPlayerCommand(iframe, 'mute');
               sendTikTokPlayerCommand(iframe, 'play');
             }
@@ -11493,6 +11755,35 @@ export default {
         return;
       }
     });
+
+    // Fallback gracefully if a cached social MP4 URL fails or expires
+    document.getElementById('storefront-main').addEventListener('error', (e) => {
+      const videoEl = e.target?.closest?.('video.social-video-player');
+      if (!videoEl) return;
+      const card = videoEl.closest('[data-social-card]');
+      if (!card) return;
+      const rawUrl = videoEl.getAttribute('data-raw-video') || '';
+      const platform = card.getAttribute('data-social-platform') || 'tiktok';
+      const preferredBase = state.socialApiBase !== null ? state.socialApiBase : getSteadfastRelayBase();
+      if (rawUrl && !videoEl.dataset.proxied && preferredBase !== null) {
+        videoEl.dataset.proxied = '1';
+        videoEl.src = `${preferredBase}/api/social/media?url=${encodeURIComponent(rawUrl)}`;
+        return;
+      }
+      const rawEmbed = card.getAttribute('data-social-embed') || '';
+      if (platform === 'tiktok' && rawEmbed && !card.querySelector('iframe.social-embed-frame')) {
+        videoEl.style.display = 'none';
+        const frame = document.createElement('iframe');
+        frame.className = 'social-embed-frame';
+        frame.src = rawEmbed;
+        frame.loading = 'eager';
+        frame.allow = 'accelerometer; autoplay; clipboard-write; encrypted-media; fullscreen; gyroscope; picture-in-picture; web-share';
+        frame.allowFullscreen = true;
+        card.querySelector('.social-post-media')?.appendChild(frame);
+        return;
+      }
+      card.classList.add('is-video-fallback');
+    }, true);
 
     // Newsletter submit
     document.getElementById('storefront-main').addEventListener('submit', async (e) => {
@@ -14501,6 +14792,8 @@ export default {
             const igHandle = extractInstagramHandle(igVal);
             const qs = new URLSearchParams({ tiktokHandle: ttHandle, igHandle, limit: '4', refresh: '1' });
             const endpoints = [`/api/social/latest?${qs.toString()}`];
+            const relayBase = getSteadfastRelayBase();
+            if (relayBase) endpoints.push(`${relayBase}/api/social/latest?${qs.toString()}`);
             const cfBase = getCloudFunctionsBase();
             if (cfBase) endpoints.push(`${cfBase}/socialLatest?${qs.toString()}`);
 
@@ -16442,6 +16735,7 @@ export default {
       state.catalogLoading = false;
       applyTranslations();
       await handleRoute();
+      fetchLatestSocialPosts().catch(() => {});
       appBootstrapped = true;
     }
 

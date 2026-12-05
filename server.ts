@@ -490,6 +490,389 @@ async function startServer() {
     });
   });
 
+  const ALLOWED_SOCIAL_MEDIA_HOSTS = [
+    '.cdninstagram.com',
+    '.fbcdn.net',
+    '.tiktokcdn.com',
+    '.tiktokcdn-us.com',
+    '.tiktokcdn-eu.com',
+    '.tiktokcdn-in.com',
+    '.ttwstatic.com',
+    '.ibytedtos.com',
+  ];
+
+  function isAllowedSocialMediaUrl(rawUrl: string): URL | null {
+    try {
+      const u = new URL(rawUrl);
+      if (u.protocol !== 'https:') return null;
+      const host = u.hostname.toLowerCase();
+      if (!host || host === 'localhost' || /^\d+\.\d+\.\d+\.\d+$/.test(host) || host.includes(':')) {
+        return null;
+      }
+      const allowed = ALLOWED_SOCIAL_MEDIA_HOSTS.some((suffix) => host.endsWith(suffix));
+      return allowed ? u : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function decodeDoubleEscapedJsonString(raw: string): string {
+    if (!raw) return '';
+    let s = raw;
+    try {
+      s = JSON.parse(`"${raw.replace(/"/g, '\\"')}"`);
+    } catch {
+      // ignore first pass failure
+    }
+    if (s.includes('\\/') || s.includes('\\u002')) {
+      try {
+        s = JSON.parse(`"${s.replace(/"/g, '\\"')}"`);
+      } catch {
+        s = s.replace(/\\u0026/gi, '&').replace(/\\u002F/gi, '/').replace(/\\u0025/gi, '%').replace(/\\\//g, '/');
+      }
+    }
+    return s.replace(/\\\//g, '/').trim();
+  }
+
+  async function fetchInstagramPostDetails(postUrl: string, fallbackHandle = 'msfas_ion20') {
+    const cleanUrl = String(postUrl || '').trim();
+    const igMatch = cleanUrl.match(/instagram\.com\/(?:[^/?#]+\/)?(reel|reels|p|tv)\/([A-Za-z0-9_-]+)/i);
+    const kindRaw = igMatch ? igMatch[1].toLowerCase() : 'reel';
+    const kind = kindRaw === 'reels' ? 'reel' : kindRaw;
+    const code = igMatch ? igMatch[2] : '';
+
+    let authorName = `@${fallbackHandle}`;
+    let authorUrl = `https://www.instagram.com/${fallbackHandle}/`;
+    let title = '';
+    let thumbnailUrl = '';
+    let videoUrl = '';
+
+    // 1) Parse rich caption, thumbnail & direct MP4 video URL from captioned embed HTML
+    if (code) {
+      try {
+        const embResp = await fetch(`https://www.instagram.com/p/${encodeURIComponent(code)}/embed/captioned/`, {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)',
+            Accept: 'text/html,application/xhtml+xml',
+            'Accept-Language': 'en-US,en;q=0.9',
+          },
+          signal: AbortSignal.timeout(8000),
+        });
+        if (embResp.ok) {
+          const html = await embResp.text();
+
+          const extractJsonFieldUrl = (field: string): string => {
+            const marker = `${field}\\":\\"`;
+            const idx = html.indexOf(marker);
+            if (idx > -1) {
+              const start = idx + marker.length;
+              const end = html.indexOf('\\"', start);
+              if (end > start && end - start < 4000) {
+                const decoded = decodeDoubleEscapedJsonString(html.slice(start, end));
+                if (/^https:\/\//i.test(decoded)) return decoded;
+              }
+            }
+            const plainMarker = `"${field}":"`;
+            const pIdx = html.indexOf(plainMarker);
+            if (pIdx > -1) {
+              const start = pIdx + plainMarker.length;
+              const end = html.indexOf('"', start);
+              if (end > start && end - start < 4000) {
+                const decoded = decodeDoubleEscapedJsonString(html.slice(start, end));
+                if (/^https:\/\//i.test(decoded)) return decoded;
+              }
+            }
+            return '';
+          };
+
+          videoUrl = extractJsonFieldUrl('video_url');
+          thumbnailUrl = extractJsonFieldUrl('display_url') || extractJsonFieldUrl('thumbnail_src');
+          if (!thumbnailUrl) {
+            const imgTag = html.match(/class="EmbeddedMediaImage"[^>]*src="([^"]+)"/i)
+              || html.match(/src="(https:\/\/scontent[^"]+)"[^>]*class="EmbeddedMediaImage"/i);
+            if (imgTag?.[1]) thumbnailUrl = imgTag[1].replace(/&amp;/g, '&');
+          }
+
+          const userMarker = 'username\\":\\"';
+          const uIdx = html.indexOf(userMarker);
+          if (uIdx > -1) {
+            const uStart = uIdx + userMarker.length;
+            const uEnd = html.indexOf('\\"', uStart);
+            if (uEnd > uStart && uEnd - uStart < 80) {
+              const uname = html.slice(uStart, uEnd).replace(/[^a-zA-Z0-9._]/g, '');
+              if (uname) {
+                authorName = `@${uname}`;
+                authorUrl = `https://www.instagram.com/${uname}/`;
+              }
+            }
+          }
+
+          const capMarker = 'edge_media_to_caption\\":{\\"edges\\":[{\\"node\\":{\\"text\\":\\"';
+          const cIdx = html.indexOf(capMarker);
+          if (cIdx > -1) {
+            const cStart = cIdx + capMarker.length;
+            const cEnd = html.indexOf('\\"', cStart);
+            if (cEnd > cStart && cEnd - cStart < 2000) {
+              title = decodeDoubleEscapedJsonString(html.slice(cStart, cEnd)).slice(0, 300);
+            }
+          }
+        }
+      } catch {
+        // ignore and fall back to Instagram v1 oEmbed below
+      }
+    }
+
+    // 2) Official Instagram v1 oEmbed endpoint for authoritative handle & fallback thumbnail
+    try {
+      const oeResp = await fetch(`https://www.instagram.com/api/v1/oembed/?url=${encodeURIComponent(cleanUrl)}`, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; MSFashionStorefront/1.0)',
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(6500),
+      });
+      if (oeResp.ok) {
+        const oe = (await oeResp.json()) as Record<string, unknown>;
+        if (typeof oe.author_name === 'string' && oe.author_name.trim()) {
+          authorName = `@${oe.author_name.trim().replace(/^@/, '')}`;
+        }
+        if (typeof oe.author_url === 'string' && oe.author_url.trim()) {
+          authorUrl = oe.author_url.trim();
+        }
+        if (!title && typeof oe.title === 'string' && oe.title.trim()) {
+          title = oe.title.trim().slice(0, 300);
+        }
+        if (!thumbnailUrl && typeof oe.thumbnail_url === 'string' && oe.thumbnail_url.trim()) {
+          thumbnailUrl = oe.thumbnail_url.trim();
+        }
+      }
+    } catch {
+      // non-fatal oEmbed fallback
+    }
+
+    return {
+      ok: Boolean(thumbnailUrl || videoUrl || code),
+      platform: 'instagram',
+      kind,
+      contentId: code,
+      authorName,
+      authorUrl,
+      title,
+      thumbnailUrl,
+      videoUrl,
+      embedUrl: code ? `https://www.instagram.com/${kind}/${code}/embed/` : '',
+    };
+  }
+
+  async function fetchTikTokProfileVideoItems(ttHandle: string): Promise<Array<Record<string, unknown>>> {
+    const urls = [
+      `https://www.tiktok.com/embed/@${encodeURIComponent(ttHandle)}`,
+      `https://www.tiktok.com/@${encodeURIComponent(ttHandle)}`,
+    ];
+    for (const url of urls) {
+      try {
+        const resp = await fetch(url, {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)',
+            Accept: 'text/html,application/xhtml+xml',
+            'Accept-Language': 'en-US,en;q=0.9',
+          },
+          signal: AbortSignal.timeout(9000),
+        });
+        if (!resp.ok) continue;
+        const html = await resp.text();
+        const frontityMatch = html.match(/<script id="__FRONTITY_CONNECT_STATE__"[^>]*>([\s\S]*?)<\/script>/);
+        if (frontityMatch?.[1]) {
+          try {
+            const parsed = JSON.parse(frontityMatch[1]) as {
+              source?: { data?: Record<string, { videoList?: Array<Record<string, unknown>> }> };
+            };
+            const dataMap = parsed?.source?.data || {};
+            const entry = Object.values(dataMap).find((v) => Array.isArray(v?.videoList) && v.videoList.length > 0);
+            if (entry && Array.isArray(entry.videoList)) {
+              return entry.videoList
+                .filter((item) => item && !item.privateItem && /^\d{12,24}$/.test(String(item.id || '')))
+                .sort((a, b) => {
+                  try {
+                    const ba = BigInt(String(a.id));
+                    const bb = BigInt(String(b.id));
+                    return bb > ba ? 1 : bb < ba ? -1 : 0;
+                  } catch {
+                    return String(b.id).localeCompare(String(a.id));
+                  }
+                });
+            }
+          } catch {
+            // fall through to regex IDs
+          }
+        }
+        const unique = new Set<string>();
+        for (const m of html.matchAll(/\/video\/(\d{15,24})/g)) {
+          if (m[1]) unique.add(m[1]);
+        }
+        if (unique.size > 0) {
+          return [...unique]
+            .sort((a, b) => {
+              try {
+                const ba = BigInt(a);
+                const bb = BigInt(b);
+                return bb > ba ? 1 : bb < ba ? -1 : 0;
+              } catch {
+                return b.localeCompare(a);
+              }
+            })
+            .map((id) => ({ id, authorUniqueId: ttHandle }));
+        }
+      } catch {
+        // try next URL
+      }
+    }
+    return [];
+  }
+
+  async function fetchTikTokSingleVideoMeta(videoUrl: string) {
+    let title = '';
+    let thumbnailUrl = '';
+    let videoStreamUrl = '';
+    let authorName = '';
+    let authorUrl = '';
+    let embedUrl = '';
+    let contentId = '';
+
+    const idMatch = videoUrl.match(/\/(?:video|v)\/(\d{8,24})/i);
+    if (idMatch?.[1]) contentId = idMatch[1];
+
+    // 1) Official TikTok oEmbed
+    try {
+      const upstream = await fetch(`https://www.tiktok.com/oembed?url=${encodeURIComponent(videoUrl)}`, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; MSFashionStorefront/1.0)',
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(6000),
+      });
+      if (upstream.ok) {
+        const data = (await upstream.json()) as Record<string, unknown>;
+        const htmlStr = typeof data.html === 'string' ? data.html : '';
+        const srcMatch = htmlStr.match(/<iframe[^>]+src=["']([^"']+)["']/i);
+        if (typeof data.title === 'string') title = data.title.trim();
+        if (typeof data.author_name === 'string') authorName = data.author_name.trim();
+        if (typeof data.author_url === 'string') authorUrl = data.author_url.trim();
+        if (typeof data.thumbnail_url === 'string') thumbnailUrl = data.thumbnail_url.trim();
+        if (typeof data.embed_product_id === 'string' && data.embed_product_id.trim()) contentId = data.embed_product_id.trim();
+        if (srcMatch?.[1]) embedUrl = srcMatch[1];
+      }
+    } catch {
+      // continue to HTML metadata fallback
+    }
+
+    // 2) Fallback: __UNIVERSAL_DATA_FOR_REHYDRATION__ on video page exposes direct MP4 playAddr, cover & desc
+    if (!videoStreamUrl || !thumbnailUrl || !title) {
+      try {
+        const pageResp = await fetch(videoUrl, {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
+            Accept: 'text/html,application/xhtml+xml',
+          },
+          signal: AbortSignal.timeout(7000),
+        });
+        if (pageResp.ok) {
+          const html = await pageResp.text();
+          const uniMatch = html.match(/<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>([\s\S]*?)<\/script>/);
+          if (uniMatch?.[1]) {
+            const parsed = JSON.parse(uniMatch[1]) as {
+              __DEFAULT_SCOPE__?: {
+                'webapp.video-detail'?: {
+                  itemInfo?: {
+                    itemStruct?: {
+                      desc?: string;
+                      author?: { uniqueId?: string; nickname?: string };
+                      video?: { cover?: string; originCover?: string; dynamicCover?: string; playAddr?: string };
+                    };
+                  };
+                };
+              };
+            };
+            const item = parsed?.__DEFAULT_SCOPE__?.['webapp.video-detail']?.itemInfo?.itemStruct;
+            if (item) {
+              if (!title && typeof item.desc === 'string') title = item.desc.trim().slice(0, 300);
+              if (!thumbnailUrl && item.video) {
+                thumbnailUrl = String(item.video.cover || item.video.originCover || item.video.dynamicCover || '').trim();
+              }
+              if (!videoStreamUrl && item.video?.playAddr) {
+                videoStreamUrl = String(item.video.playAddr).trim();
+              }
+              if (!authorName && item.author?.uniqueId) {
+                authorName = `@${item.author.uniqueId}`;
+                if (!authorUrl) authorUrl = `https://www.tiktok.com/@${item.author.uniqueId}`;
+              }
+            }
+          }
+        }
+      } catch {
+        // non-fatal fallback
+      }
+    }
+
+    if (!embedUrl && contentId) {
+      embedUrl = `https://www.tiktok.com/player/v1/${contentId}?embed_from=oembed&music_info=1&description=1&controls=1&play_button=1&volume_control=1&fullscreen_button=1&rel=0&muted=1&loop=1&autoplay=0`;
+    }
+
+    return {
+      ok: Boolean(embedUrl || videoStreamUrl || thumbnailUrl),
+      platform: 'tiktok',
+      postUrl: videoUrl,
+      title,
+      authorName,
+      authorUrl,
+      thumbnailUrl,
+      videoUrl: videoStreamUrl,
+      embedProductId: contentId,
+      embedUrl,
+    };
+  }
+
+  app.get('/api/social/media', async (req, res) => {
+    const rawUrl = String(req.query.url || '').trim();
+    const safeUrl = isAllowedSocialMediaUrl(rawUrl);
+    if (!safeUrl) {
+      return res.status(400).json({ error: 'Allowed Instagram/TikTok CDN URL required' });
+    }
+    try {
+      const headers: Record<string, string> = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0.0.0 Safari/537.36',
+      };
+      if (typeof req.headers.range === 'string') {
+        headers.Range = req.headers.range;
+      }
+      const upstream = await fetch(safeUrl.toString(), {
+        headers,
+        signal: AbortSignal.timeout(12000),
+      });
+      if (!upstream.ok && upstream.status !== 206) {
+        return res.status(502).end();
+      }
+      const ct = upstream.headers.get('content-type') || 'application/octet-stream';
+      if (!ct.startsWith('image/') && !ct.startsWith('video/')) {
+        return res.status(415).end();
+      }
+      res.status(upstream.status);
+      res.setHeader('Content-Type', ct);
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      res.setHeader('Cache-Control', 'public, max-age=1800');
+      const acceptRanges = upstream.headers.get('accept-ranges');
+      const contentRange = upstream.headers.get('content-range');
+      const contentLength = upstream.headers.get('content-length');
+      if (acceptRanges) res.setHeader('Accept-Ranges', acceptRanges);
+      if (contentRange) res.setHeader('Content-Range', contentRange);
+      if (contentLength) res.setHeader('Content-Length', contentLength);
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      return res.send(buf);
+    } catch {
+      return res.status(502).end();
+    }
+  });
+
   app.get('/api/social/oembed', async (req, res) => {
     const rawUrl = String(req.query.url || '').trim();
     if (!rawUrl) {
@@ -511,36 +894,31 @@ async function startServer() {
       return res.status(400).json({ error: 'Only TikTok and Instagram URLs are supported' });
     }
 
-    const endpoint = isTikTok
-      ? `https://www.tiktok.com/oembed?url=${encodeURIComponent(parsedUrl.toString())}`
-      : `https://www.instagram.com/api/v1/oembed/?url=${encodeURIComponent(parsedUrl.toString())}`;
-
     try {
-      const upstream = await fetch(endpoint, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (compatible; MSFashionStorefront/1.0)',
-          Accept: 'application/json',
-        },
-        signal: AbortSignal.timeout(8000),
-      });
-      if (!upstream.ok) {
-        return res.status(502).json({ error: `oEmbed upstream returned ${upstream.status}` });
+      if (isInstagram) {
+        const ig = await fetchInstagramPostDetails(parsedUrl.toString());
+        if (!ig.ok) {
+          return res.status(502).json({ error: 'Instagram post metadata unavailable' });
+        }
+        return res.json({
+          ok: true,
+          platform: 'instagram',
+          postUrl: parsedUrl.toString(),
+          title: ig.title,
+          authorName: ig.authorName,
+          authorUrl: ig.authorUrl,
+          thumbnailUrl: ig.thumbnailUrl,
+          videoUrl: ig.videoUrl,
+          embedProductId: ig.contentId,
+          embedUrl: ig.embedUrl,
+        });
       }
-      const data = (await upstream.json()) as Record<string, unknown>;
-      const htmlStr = typeof data.html === 'string' ? data.html : '';
-      const srcMatch = htmlStr.match(/<iframe[^>]+src=["']([^"']+)["']/i);
-      return res.json({
-        ok: true,
-        platform: isTikTok ? 'tiktok' : 'instagram',
-        postUrl: parsedUrl.toString(),
-        title: typeof data.title === 'string' ? data.title : '',
-        authorName: typeof data.author_name === 'string' ? data.author_name : '',
-        authorUrl: typeof data.author_url === 'string' ? data.author_url : '',
-        thumbnailUrl: typeof data.thumbnail_url === 'string' ? data.thumbnail_url : '',
-        embedProductId: typeof data.embed_product_id === 'string' ? data.embed_product_id : '',
-        embedUrl: srcMatch ? srcMatch[1] : '',
-        html: htmlStr,
-      });
+
+      const tt = await fetchTikTokSingleVideoMeta(parsedUrl.toString());
+      if (!tt.ok) {
+        return res.status(502).json({ error: 'TikTok metadata unavailable' });
+      }
+      return res.json(tt);
     } catch (err) {
       return res.status(502).json({
         error: err instanceof Error ? err.message : 'Failed to fetch social oEmbed',
@@ -567,22 +945,6 @@ async function startServer() {
       return res.json(cached.payload);
     }
 
-    const extractTikTokIds = (html: string) => {
-      const unique = new Set<string>();
-      for (const m of html.matchAll(/\/video\/(\d{15,24})/g)) {
-        if (m[1]) unique.add(m[1]);
-      }
-      return [...unique].sort((a, b) => {
-        try {
-          const ba = BigInt(a);
-          const bb = BigInt(b);
-          return bb > ba ? 1 : bb < ba ? -1 : 0;
-        } catch {
-          return b.localeCompare(a);
-        }
-      });
-    };
-
     const snowflakeToIso = (id: string) => {
       try {
         const sec = Number(BigInt(id) >> 32n);
@@ -598,89 +960,38 @@ async function startServer() {
     const tiktokPosts: Array<Record<string, unknown>> = [];
     const instagramPosts: Array<Record<string, unknown>> = [];
 
-    // 1. Live TikTok profile feed (embed endpoint exposes public video IDs cleanly)
+    // 1. Live TikTok profile feed (parses __FRONTITY_CONNECT_STATE__ for covers, captions & MP4 URLs)
     try {
-      let videoIds: string[] = [];
-      const ttUrls = [
-        `https://www.tiktok.com/embed/@${encodeURIComponent(ttHandle)}`,
-        `https://www.tiktok.com/@${encodeURIComponent(ttHandle)}`,
-      ];
-      for (const url of ttUrls) {
-        try {
-          const resp = await fetch(url, {
-            headers: {
-              'User-Agent': 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)',
-              Accept: 'text/html,application/xhtml+xml',
-              'Accept-Language': 'en-US,en;q=0.9',
-            },
-            signal: AbortSignal.timeout(9000),
-          });
-          if (resp.ok) {
-            const html = await resp.text();
-            const found = extractTikTokIds(html);
-            if (found.length) {
-              videoIds = found;
-              break;
-            }
-          }
-        } catch {
-          // try next TikTok endpoint
-        }
-      }
-
-      const topIds = videoIds.slice(0, limit);
-      const enriched = await Promise.allSettled(
-        topIds.map(async (videoId) => {
-          const postUrl = `https://www.tiktok.com/@${ttHandle}/video/${videoId}`;
-          let title = '';
-          let thumbnailUrl = '';
-          let authorName = `@${ttHandle}`;
-          let authorUrl = `https://www.tiktok.com/@${ttHandle}`;
-          try {
-            const oeResp = await fetch(`https://www.tiktok.com/oembed?url=${encodeURIComponent(postUrl)}`, {
-              headers: {
-                'User-Agent': 'Mozilla/5.0 (compatible; MSFashionStorefront/1.0)',
-                Accept: 'application/json',
-              },
-              signal: AbortSignal.timeout(4000),
-            });
-            if (oeResp.ok) {
-              const oe = (await oeResp.json()) as Record<string, unknown>;
-              if (typeof oe.title === 'string' && oe.title.trim()) title = oe.title.trim();
-              if (typeof oe.thumbnail_url === 'string' && oe.thumbnail_url.trim()) thumbnailUrl = oe.thumbnail_url.trim();
-              if (typeof oe.author_name === 'string' && oe.author_name.trim()) {
-                authorName = `@${oe.author_name.trim().replace(/^@/, '')}`;
-              }
-              if (typeof oe.author_url === 'string' && oe.author_url.trim()) authorUrl = oe.author_url.trim();
-            }
-          } catch {
-            // optional oEmbed metadata fallback
-          }
-
-          return {
-            id: `tt_live_${videoId}`,
-            platform: 'tiktok',
-            handle: authorName,
-            authorUrl,
-            contentId: videoId,
-            createdAtIso: snowflakeToIso(videoId),
-            typeLabel: 'Latest Video',
-            typeLabelBn: 'সর্বশেষ ভিডিও',
-            title,
-            caption: title,
-            captionBn: title,
-            thumbnailUrl,
-            imageUrl: thumbnailUrl,
-            postUrl,
-            embedUrl: `https://www.tiktok.com/player/v1/${videoId}?embed_from=oembed&music_info=1&description=1&controls=1&play_button=1&volume_control=1&fullscreen_button=1&rel=0&muted=1&loop=1&autoplay=0`,
-            oembedFetched: true,
-            liveDiscovered: true,
-          };
-        })
-      );
-
-      for (const r of enriched) {
-        if (r.status === 'fulfilled' && r.value) tiktokPosts.push(r.value);
+      const videoItems = await fetchTikTokProfileVideoItems(ttHandle);
+      const topItems = videoItems.slice(0, limit);
+      for (const item of topItems) {
+        const videoId = String(item.id || '').trim();
+        if (!videoId) continue;
+        const postUrl = `https://www.tiktok.com/@${ttHandle}/video/${videoId}`;
+        const title = typeof item.desc === 'string' ? item.desc.trim().slice(0, 300) : '';
+        const thumbnailUrl = String(item.coverUrl || item.originCoverUrl || item.dynamicCoverUrl || '').trim();
+        const videoUrl = String(item.playAddr || '').trim();
+        const handleClean = String(item.authorUniqueId || ttHandle).trim().replace(/^@/, '');
+        tiktokPosts.push({
+          id: `tt_live_${videoId}`,
+          platform: 'tiktok',
+          handle: `@${handleClean}`,
+          authorUrl: `https://www.tiktok.com/@${handleClean}`,
+          contentId: videoId,
+          createdAtIso: snowflakeToIso(videoId),
+          typeLabel: 'Latest Video',
+          typeLabelBn: 'সর্বশেষ ভিডিও',
+          title,
+          caption: title,
+          captionBn: title,
+          thumbnailUrl,
+          imageUrl: thumbnailUrl,
+          videoUrl,
+          postUrl,
+          embedUrl: `https://www.tiktok.com/player/v1/${videoId}?embed_from=oembed&music_info=1&description=1&controls=1&play_button=1&volume_control=1&fullscreen_button=1&rel=0&muted=1&loop=1&autoplay=0`,
+          oembedFetched: true,
+          liveDiscovered: true,
+        });
       }
     } catch {
       // non-fatal TikTok error
@@ -711,6 +1022,9 @@ async function startServer() {
             const thumb = typeof item.thumbnail_url === 'string' && item.thumbnail_url.trim()
               ? item.thumbnail_url.trim()
               : (typeof item.media_url === 'string' ? item.media_url.trim() : '');
+            const vidUrl = String(item.media_type || '').toUpperCase() === 'VIDEO' && typeof item.media_url === 'string'
+              ? item.media_url.trim()
+              : '';
             instagramPosts.push({
               id: `ig_live_${code}`,
               platform: 'instagram',
@@ -725,6 +1039,7 @@ async function startServer() {
               captionBn: captionText,
               thumbnailUrl: thumb,
               imageUrl: thumb,
+              videoUrl: vidUrl,
               postUrl: permalink,
               embedUrl: code ? `https://www.instagram.com/${kind}/${code}/embed/` : '',
               oembedFetched: true,

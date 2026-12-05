@@ -389,6 +389,261 @@ export default {
       }
     }
 
+    // Public social media helpers for GitHub Pages (CORS-safe, strictly allowlisted hosts)
+    const ALLOWED_SOCIAL_HOSTS = [
+      '.cdninstagram.com',
+      '.fbcdn.net',
+      '.tiktokcdn.com',
+      '.tiktokcdn-us.com',
+      '.tiktokcdn-eu.com',
+      '.tiktokcdn-in.com',
+      '.ttwstatic.com',
+      '.ibytedtos.com'
+    ];
+    const isAllowedMediaUrl = (raw) => {
+      try {
+        const u = new URL(raw);
+        if (u.protocol !== 'https:') return null;
+        const h = u.hostname.toLowerCase();
+        if (!h || h === 'localhost' || /^\d+\.\d+\.\d+\.\d+$/.test(h) || h.includes(':')) return null;
+        return ALLOWED_SOCIAL_HOSTS.some((s) => h.endsWith(s)) ? u : null;
+      } catch {
+        return null;
+      }
+    };
+    const decodeDoubleEscaped = (raw) => {
+      let s = String(raw || '');
+      try { s = JSON.parse('"' + s.replace(/"/g, '\\"') + '"'); } catch {}
+      if (s.includes('\\/') || s.includes('\\u002')) {
+        try { s = JSON.parse('"' + s.replace(/"/g, '\\"') + '"'); }
+        catch { s = s.replace(/\\u0026/gi, '&').replace(/\\u002F/gi, '/').replace(/\\u0025/gi, '%').replace(/\\\//g, '/'); }
+      }
+      return s.replace(/\\\//g, '/').trim();
+    };
+
+    if (path === '/api/social/media' && request.method === 'GET') {
+      const target = isAllowedMediaUrl(url.searchParams.get('url') || '');
+      if (!target) return jsonResponse({ error: 'Allowed Instagram/TikTok CDN URL required' }, 400, request, env);
+      try {
+        const headers = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0.0.0 Safari/537.36' };
+        const rng = request.headers.get('Range');
+        if (rng) headers.Range = rng;
+        const up = await fetch(target.toString(), { headers });
+        if (!up.ok && up.status !== 206) return new Response(null, { status: 502, headers: corsHeaders(request, env) });
+        const ct = up.headers.get('content-type') || '';
+        if (!ct.startsWith('image/') && !ct.startsWith('video/')) return new Response(null, { status: 415, headers: corsHeaders(request, env) });
+        const outHeaders = {
+          ...corsHeaders(request, env),
+          'Content-Type': ct,
+          'Cross-Origin-Resource-Policy': 'cross-origin',
+          'Cache-Control': 'public, max-age=1800'
+        };
+        for (const h of ['accept-ranges', 'content-range', 'content-length']) {
+          const val = up.headers.get(h);
+          if (val) outHeaders[h] = val;
+        }
+        return new Response(up.body, { status: up.status, headers: outHeaders });
+      } catch {
+        return new Response(null, { status: 502, headers: corsHeaders(request, env) });
+      }
+    }
+
+    if (path === '/api/social/oembed' && request.method === 'GET') {
+      const rawUrl = String(url.searchParams.get('url') || '').trim();
+      let parsedUrl;
+      try { parsedUrl = new URL(rawUrl); } catch { return jsonResponse({ error: 'Invalid URL' }, 400, request, env); }
+      const host = parsedUrl.hostname.toLowerCase();
+      const isTikTok = host === 'tiktok.com' || host.endsWith('.tiktok.com');
+      const isInstagram = host === 'instagram.com' || host.endsWith('.instagram.com');
+      if (!isTikTok && !isInstagram) return jsonResponse({ error: 'Only TikTok and Instagram URLs are supported' }, 400, request, env);
+
+      if (isInstagram) {
+        const igMatch = rawUrl.match(/instagram\.com\/(?:[^/?#]+\/)?(reel|reels|p|tv)\/([A-Za-z0-9_-]+)/i);
+        const kindRaw = igMatch ? igMatch[1].toLowerCase() : 'reel';
+        const kind = kindRaw === 'reels' ? 'reel' : kindRaw;
+        const code = igMatch ? igMatch[2] : '';
+        let authorName = '@msfas_ion20';
+        let authorUrl = 'https://www.instagram.com/msfas_ion20/';
+        let title = '';
+        let thumbnailUrl = '';
+        let videoUrl = '';
+        if (code) {
+          try {
+            const emb = await fetch(`https://www.instagram.com/p/${encodeURIComponent(code)}/embed/captioned/`, {
+              headers: { 'User-Agent': 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)' }
+            });
+            if (emb.ok) {
+              const html = await emb.text();
+              const pickField = (field) => {
+                const mk = `${field}\\":\\"`;
+                const idx = html.indexOf(mk);
+                if (idx > -1) {
+                  const s = idx + mk.length;
+                  const e = html.indexOf('\\"', s);
+                  if (e > s && e - s < 4000) {
+                    const dec = decodeDoubleEscaped(html.slice(s, e));
+                    if (/^https:\/\//i.test(dec)) return dec;
+                  }
+                }
+                return '';
+              };
+              videoUrl = pickField('video_url');
+              thumbnailUrl = pickField('display_url') || pickField('thumbnail_src');
+              if (!thumbnailUrl) {
+                const im = html.match(/class="EmbeddedMediaImage"[^>]*src="([^"]+)"/i) || html.match(/src="(https:\/\/scontent[^"]+)"[^>]*class="EmbeddedMediaImage"/i);
+                if (im?.[1]) thumbnailUrl = im[1].replace(/&amp;/g, '&');
+              }
+              const umk = 'username\\":\\"';
+              const ui = html.indexOf(umk);
+              if (ui > -1) {
+                const us = ui + umk.length;
+                const ue = html.indexOf('\\"', us);
+                if (ue > us && ue - us < 80) {
+                  const un = html.slice(us, ue).replace(/[^a-zA-Z0-9._]/g, '');
+                  if (un) { authorName = `@${un}`; authorUrl = `https://www.instagram.com/${un}/`; }
+                }
+              }
+              const cmk = 'edge_media_to_caption\\":{\\"edges\\":[{\\"node\\":{\\"text\\":\\"';
+              const ci = html.indexOf(cmk);
+              if (ci > -1) {
+                const cs = ci + cmk.length;
+                const ce = html.indexOf('\\"', cs);
+                if (ce > cs && ce - cs < 2000) title = decodeDoubleEscaped(html.slice(cs, ce)).slice(0, 300);
+              }
+            }
+          } catch {}
+        }
+        try {
+          const oeResp = await fetch(`https://www.instagram.com/api/v1/oembed/?url=${encodeURIComponent(rawUrl)}`, {
+            headers: { 'User-Agent': 'Mozilla/5.0 (compatible; MSFashionStorefront/1.0)', Accept: 'application/json' }
+          });
+          if (oeResp.ok) {
+            const oe = await oeResp.json().catch(() => ({}));
+            if (oe.author_name) authorName = `@${String(oe.author_name).replace(/^@/, '')}`;
+            if (oe.author_url) authorUrl = String(oe.author_url);
+            if (!title && oe.title) title = String(oe.title).slice(0, 300);
+            if (!thumbnailUrl && oe.thumbnail_url) thumbnailUrl = String(oe.thumbnail_url);
+          }
+        } catch {}
+        return jsonResponse({
+          ok: Boolean(thumbnailUrl || videoUrl || code),
+          platform: 'instagram',
+          postUrl: rawUrl,
+          title,
+          authorName,
+          authorUrl,
+          thumbnailUrl,
+          videoUrl,
+          embedProductId: code,
+          embedUrl: code ? `https://www.instagram.com/${kind}/${code}/embed/` : ''
+        }, 200, request, env);
+      }
+
+      // TikTok single video metadata
+      let title = '';
+      let thumbnailUrl = '';
+      let videoUrl = '';
+      let authorName = '';
+      let authorUrl = '';
+      let embedUrl = '';
+      const idM = rawUrl.match(/\/(?:video|v)\/(\d{8,24})/i);
+      let contentId = idM ? idM[1] : '';
+      try {
+        const page = await fetch(rawUrl, {
+          headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0.0.0 Safari/537.36' }
+        });
+        if (page.ok) {
+          const html = await page.text();
+          const um = html.match(/<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>([\s\S]*?)<\/script>/);
+          if (um?.[1]) {
+            const parsed = JSON.parse(um[1]);
+            const item = parsed?.__DEFAULT_SCOPE__?.['webapp.video-detail']?.itemInfo?.itemStruct;
+            if (item) {
+              title = String(item.desc || '').slice(0, 300);
+              thumbnailUrl = String(item.video?.cover || item.video?.originCover || item.video?.dynamicCover || '');
+              videoUrl = String(item.video?.playAddr || '');
+              if (item.author?.uniqueId) {
+                authorName = `@${item.author.uniqueId}`;
+                authorUrl = `https://www.tiktok.com/@${item.author.uniqueId}`;
+              }
+            }
+          }
+        }
+      } catch {}
+      if (contentId) {
+        embedUrl = `https://www.tiktok.com/player/v1/${contentId}?embed_from=oembed&music_info=1&description=1&controls=1&play_button=1&volume_control=1&fullscreen_button=1&rel=0&muted=1&loop=1&autoplay=0`;
+      }
+      return jsonResponse({
+        ok: Boolean(embedUrl || videoUrl || thumbnailUrl),
+        platform: 'tiktok',
+        postUrl: rawUrl,
+        title,
+        authorName,
+        authorUrl,
+        thumbnailUrl,
+        videoUrl,
+        embedProductId: contentId,
+        embedUrl
+      }, 200, request, env);
+    }
+
+    if (path === '/api/social/latest' && request.method === 'GET') {
+      const cleanHandle = (v, fb) => String(v || '').trim().replace(/^@+/, '').replace(/[^a-zA-Z0-9._]/g, '').slice(0, 60) || fb;
+      const ttHandle = cleanHandle(url.searchParams.get('tiktokHandle'), 'msafashion20');
+      const igHandle = cleanHandle(url.searchParams.get('igHandle'), 'msfas_ion20');
+      const limit = Math.max(1, Math.min(8, Math.floor(Number(url.searchParams.get('limit') || 4) || 4)));
+      const tiktokPosts = [];
+      try {
+        const resp = await fetch(`https://www.tiktok.com/embed/@${encodeURIComponent(ttHandle)}`, {
+          headers: { 'User-Agent': 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)' }
+        });
+        if (resp.ok) {
+          const html = await resp.text();
+          const fm = html.match(/<script id="__FRONTITY_CONNECT_STATE__"[^>]*>([\s\S]*?)<\/script>/);
+          if (fm?.[1]) {
+            const parsed = JSON.parse(fm[1]);
+            const entry = Object.values(parsed?.source?.data || {}).find((v) => Array.isArray(v?.videoList) && v.videoList.length > 0);
+            const items = (entry?.videoList || [])
+              .filter((it) => it && !it.privateItem && /^\d{12,24}$/.test(String(it.id || '')))
+              .sort((a, b) => (BigInt(String(b.id)) > BigInt(String(a.id)) ? 1 : -1))
+              .slice(0, limit);
+            for (const item of items) {
+              const vid = String(item.id);
+              const handleClean = String(item.authorUniqueId || ttHandle).replace(/^@/, '');
+              tiktokPosts.push({
+                id: `tt_live_${vid}`,
+                platform: 'tiktok',
+                handle: `@${handleClean}`,
+                authorUrl: `https://www.tiktok.com/@${handleClean}`,
+                contentId: vid,
+                typeLabel: 'Latest Video',
+                typeLabelBn: 'সর্বশেষ ভিডিও',
+                title: String(item.desc || '').slice(0, 300),
+                caption: String(item.desc || '').slice(0, 300),
+                captionBn: String(item.desc || '').slice(0, 300),
+                thumbnailUrl: String(item.coverUrl || item.originCoverUrl || item.dynamicCoverUrl || ''),
+                imageUrl: String(item.coverUrl || item.originCoverUrl || item.dynamicCoverUrl || ''),
+                videoUrl: String(item.playAddr || ''),
+                postUrl: `https://www.tiktok.com/@${handleClean}/video/${vid}`,
+                embedUrl: `https://www.tiktok.com/player/v1/${vid}?embed_from=oembed&music_info=1&description=1&controls=1&play_button=1&volume_control=1&fullscreen_button=1&rel=0&muted=1&loop=1&autoplay=0`,
+                oembedFetched: true,
+                liveDiscovered: true
+              });
+            }
+          }
+        }
+      } catch {}
+      return jsonResponse({
+        ok: true,
+        syncedAt: new Date().toISOString(),
+        tiktokHandle: `@${ttHandle}`,
+        igHandle: `@${igHandle}`,
+        instagramConfigured: false,
+        tiktok: tiktokPosts,
+        instagram: []
+      }, 200, request, env);
+    }
+
     return jsonResponse({ error: 'Not found' }, 404, request, env);
   }
 };
